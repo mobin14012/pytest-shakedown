@@ -91,8 +91,7 @@ def test_it():
     now = datetime.datetime.now(datetime.timezone.utc)
     assert now + datetime.timedelta(days=1) > now
 """),
-    # Flaky for a reason no axis controls. The right answer is "don't know".
-    "unsupported: uuid4 uses OS randomness": (None, "def test_it(): assert uuid.uuid4().bytes[0] >= 128"),
+    "uuid4, which uses the system's randomness": ("rng", "def test_it(): assert uuid.uuid4().bytes[0] >= 128"),
 }
 
 

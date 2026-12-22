@@ -339,7 +339,12 @@ class Doctor:
         return self.by_rate("threads", [Condition(thread_delay=0.3)])
 
     def _try_copies(self):
-        return self.by_rate("copies", [Condition(copies=4)])
+        # Four runs are likelier to contain a failure than one, for any flaky test.
+        # So compare with four runs as well, just not at the same time.
+        together, in_turn = Condition(copies=4), Condition(copies=4, in_turn=True)
+        if not self.sample("copies", "screen", together, self.screen_n).fails:
+            return None
+        return self.confirm("copies", together, in_turn)
 
     def _try_load(self):
         return self.by_rate("load", [Condition(load=2 * (os.cpu_count() or 2))])

@@ -37,6 +37,9 @@ class TestCase(unittest.TestCase):
 @pytest.fixture
 def value(): return random.random()
 def test_fixture(value): assert value > 0.03
+def test_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 48714)); s.listen(); time.sleep(1.5)
 def test_hang(): time.sleep(60)
 def test_exit(): os._exit(3)
 @pytest.mark.skip
@@ -66,6 +69,8 @@ def runner(tmp_path_factory):
     ("thread", Condition(thread_delay=0.4), True),
     ("thread", Condition(), False),
     ("clean", Condition(copies=3), False),
+    ("port", Condition(copies=3), True),
+    ("port", Condition(copies=3, in_turn=True), False),
 ])
 def test_condition_reaches_the_test(runner, test, condition, failed):
     assert runner.run(f"test_it.py::test_{test}", condition).failed is failed

@@ -83,6 +83,7 @@ def build_parser():
     p.add_argument("--network", help="'block', or seconds of latency")
     p.add_argument("--thread-delay", type=float)
     p.add_argument("--copies", type=_positive, default=1)
+    p.add_argument("--in-turn", action="store_true", help="run the copies one after another")
     p.add_argument("--load", type=int, default=0)
     p.add_argument("--after", action="append", default=[], metavar="TEST")
 
@@ -161,7 +162,8 @@ def _run(args):
             raise ShakedownError("--network takes 'block' or a number of seconds") from None
     condition = Condition(
         hash_seed=args.hash_seed, rng_seed=args.rng_seed, clock=args.clock, tz=args.tz,
-        network=args.network, thread_delay=args.thread_delay, copies=args.copies, load=args.load,
+        network=args.network, thread_delay=args.thread_delay, copies=args.copies,
+        in_turn=args.in_turn, load=args.load,
         after=tuple(args.after))
     runner = Runner(args.project, args.python, args.timeout)
     if args.clock and not runner.has["time_machine"]:

@@ -124,6 +124,22 @@ def test_slow_suite_is_skipped_not_blamed():
     assert not d.causes and "too slow" in d.skipped[0]
 
 
+def test_copies_are_not_blamed_for_plain_flakiness():
+    import random
+    rng = random.Random(3)
+
+    def fails(cond):  # each copy fails 30% of the time, whether alone or not
+        return any(rng.random() < 0.3 for _ in range(cond.copies))
+
+    blamed = sum(bool(diagnose(fails, axes=["copies"]).causes) for _ in range(200))
+    assert blamed / 200 < 0.03
+
+
+def test_colliding_copies_are_found():
+    d = diagnose(lambda c: c.copies > 1 and not c.in_turn)
+    assert d.causes[0].axis == "copies"
+
+
 def test_outage_during_confirmation_is_not_a_cause():
     runs = []
 
@@ -229,10 +245,11 @@ def test_html_escapes_test_output():
 
 
 def test_repro_command_parses_back_to_the_same_condition():
-    cond = Condition(3, 4, "2025-01-01", "UTC0", "2", 0.5, 4, 8, ("t.py::a", "t.py::b"))
+    cond = Condition(3, 4, "2025-01-01", "UTC0", "2", 0.5, 4, True, 8, ("t.py::a", "t.py::b"))
     args = cli.build_parser().parse_args(["run", "t.py::x", *cond.flags()])
     assert (args.hash_seed, args.rng_seed, args.clock, args.tz) == (3, 4, "2025-01-01", "UTC0")
-    assert (args.network, args.thread_delay, args.copies, args.load) == ("2", 0.5, 4, 8)
+    assert (args.network, args.thread_delay, args.copies, args.in_turn, args.load) == (
+        "2", 0.5, 4, True, 8)
     assert tuple(args.after) == cond.after
 
 

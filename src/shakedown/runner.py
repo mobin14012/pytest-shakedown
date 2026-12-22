@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 PROBE_DIR = Path(__file__).parent / "probe"
@@ -32,6 +32,7 @@ class Condition:
     network: str | None = None  # "block", or seconds of added latency
     thread_delay: float | None = None
     copies: int = 1
+    in_turn: bool = False  # run the copies one after another instead of at once
     load: int = 0
     after: tuple[str, ...] = ()
 
@@ -42,7 +43,7 @@ class Condition:
             if value is not None:
                 out += ["--" + name.replace("_", "-"), str(value)]
         if self.copies > 1:
-            out += ["--copies", str(self.copies)]
+            out += ["--copies", str(self.copies)] + ["--in-turn"] * self.in_turn
         if self.load:
             out += ["--load", str(self.load)]
         for node in self.after:
@@ -65,7 +66,7 @@ class Condition:
         if self.thread_delay:
             parts.append(f"threads start {self.thread_delay}s late")
         if self.copies > 1:
-            parts.append(f"{self.copies} copies at once")
+            parts.append(f"{self.copies} copies " + ("in turn" if self.in_turn else "at once"))
         if self.load:
             parts.append(f"CPU load ({self.load} busy processes)")
         if self.after:
@@ -174,6 +175,10 @@ class Runner:
 
     def run(self, nodeid, cond=Condition()) -> Outcome:
         """Run `nodeid` once. With copies > 1, it fails if any copy fails."""
+        if cond.in_turn:
+            single = replace(cond, copies=1, in_turn=False)
+            outcomes = [self.run(nodeid, single) for _ in range(cond.copies)]
+            return next((o for o in outcomes if o.failed), outcomes[0])
         select = [*cond.after, nodeid]
         files = list(dict.fromkeys(n.split("::")[0] for n in select))
         if len(files) > 100:  # Windows caps command lines at 32k characters

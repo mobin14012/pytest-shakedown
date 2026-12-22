@@ -2,18 +2,26 @@
 
 **Takes a flaky pytest failure from GitHub Actions, makes it happen on your machine, and shows what triggers it.**
 
+A test in [Hypothesis](https://github.com/HypothesisWorks/hypothesis) failed CI six times in three weeks. It
+fails about once in 650 runs. Shakedown found it, and a command that makes it fail every time:
+
 ```console
-$ shakedown scan aio-libs/aiohttp        # tests that failed, then passed on the same commit
+$ shakedown scan HypothesisWorks/hypothesis        # tests that failed, then passed on the same commit
 $ shakedown diagnose --cases shakedown-cases.json
 
-CAUSE: Test-order dependence
-  failed 10/10  after test_prices.py::test_euro_prices
-  failed 0/10  alone, nothing changed
+CAUSE: Unseeded randomness
+  failed 10/10  random seed 102
+  failed 0/10  random seed 5
+  error: AssertionError: assert {'alternative'} == {'alternative', 'from bundle'}
+  CI:    Same error type as the CI failure.
   reproduce it:
-    shakedown run test_prices.py::test_default_currency --after test_prices.py::test_euro_prices
+    shakedown run tests/cover/test_stateful.py::test_one_of_bundle_and_other... --rng-seed 102
 ```
 
-(The diagnosis shown is from `shakedown demo`, not from aiohttp.)
+(Shortened; run with `--axes rng --sweep 5000 --budget 3600`. The cause and a fix are in the
+[field study](field-study/README.md).)
+
+![The HTML report for that test](docs/report.png)
 
 ## Install
 
@@ -33,14 +41,15 @@ shakedown demo          # about a minute; also: demo hash | rng | clock | thread
    seed and clock are tried first.
 3. **Confirm.** The most suspicious setting and its opposite each get 10 new runs. A cause is reported only if
    the failure rates differ by Fisher's exact test, corrected for the number of conditions. For test order,
-   delta debugging first finds the smallest set of tests that matters.
+   delta debugging first finds the smallest set of tests that matters. The two settings take turns, so a
+   network outage in the middle does not look like a cause.
 4. **Compare.** The local error type is checked against the CI one, and a mismatch is reported.
 
 | Axis | What is changed |
 |---|---|
-| `order` | which tests run first |
+| `order` | which tests run first, including random orders of the whole suite |
 | `hash` | `PYTHONHASHSEED` |
-| `rng` | seed of `random` and NumPy's global generator |
+| `rng` | seeds for `random`, NumPy, `uuid4` and `secrets`: 20 in fresh processes, then up to 500 quickly in one |
 | `clock` | the date and time (leap day, new year, weekend, the CI failure's time) |
 | `tz` | the local timezone |
 | `network` | non-local connections blocked, or delayed |
@@ -48,23 +57,61 @@ shakedown demo          # about a minute; also: demo hash | rng | clock | thread
 | `copies` | several copies run at once |
 | `load` | every CPU core kept busy |
 
-`--explain MODEL` adds a plain-English summary from a local [Ollama](https://ollama.com) model. The model only
-rewords the result; it does not pick the cause.
+## Explanations in plain English (optional)
+
+An AI model can reword the result. It does not pick the cause.
+
+```console
+shakedown diagnose TEST --explain ollama:MODEL     # local, nothing leaves your computer
+shakedown login                                    # sign in with ChatGPT in the browser, once
+shakedown diagnose TEST --explain chatgpt          # or chatgpt:MODEL
+```
+
+ChatGPT works through OpenAI's [Codex CLI](https://github.com/openai/codex)
+(`npm install -g @openai/codex`), which does the sign-in and keeps the tokens. It uses your ChatGPT plan's
+limits, and sends the test's name, its error message and the diagnosis to OpenAI.
+
+## Safety
 
 **Your tests really run**, up to a few hundred times and sometimes several at once. Don't point Shakedown at
 tests that touch production systems, and only diagnose projects whose code you trust.
 
-## Results so far
+## How accurate is it?
 
-`benchmark/run.py`: 18 of 18 correct on 13 tests with a known cause, 4 healthy tests, and 1 flake with an
-unsupported cause (the right answer there is "don't know"). The cases are small, synthetic and written by the
-tool's author, so this shows that the method works, not how accurate it is on real projects. That still has to
-be measured, for example on the dataset from
-[An Empirical Study of Flaky Tests in Python](https://zenodo.org/records/4659936).
+Tested on 140 real flaky tests from [An Empirical Study of Flaky Tests in Python](https://zenodo.org/records/4450435)
+(Gruber et al., 2021), whose causes were established by the researchers. The projects are from 2020 or
+earlier; 30 of the tests could not be run any more, and 30 now fail every time, mostly because a website is
+gone. That leaves 80:
+
+| Cause | Correct | Wrong | Don't know |
+|---|---|---|---|
+| Test order | 20 | 3 | 30 |
+| Randomness | 7 | 1 | 9 |
+| Network | 1 | 0 | 6 |
+| Time, files | 0 | 1 | 2 |
+| **Total** | **28** | **5** | **47** |
+
+- **When it names a cause, it is right 85% of the time** (28 of 33).
+- **It finds the cause of 35%** (28 of 80). In 40 of the 47 "don't know" cases the test never failed on its
+  own in the 10 baseline runs, and nothing Shakedown tried made it fail reliably.
+
+These numbers are for commit `9d2d43a`, which was fixed before the first of the 140 results came in; bugs were
+only fixed using 60 other tests from the dataset. The results then exposed one more flaw, an unfair comparison
+in the `copies` check behind at least one of the wrong answers. It has been corrected since, and the numbers above
+have not been updated for it. The time limit was 5 minutes per test, and the `load` axis was off.
+[Every result](benchmark/dataset/results.csv) ·
+[how it was run](benchmark/dataset/run.py)
+
+A second, smaller benchmark (`benchmark/run.py`) has 18 made-up tests, and serves as a regression check.
+
+In the [field study](field-study/README.md), scanning the CI history of 80 well-known projects found 155 flaky
+tests in 24 of them. So far that has led to
+[a fix for Hypothesis](https://github.com/HypothesisWorks/hypothesis/pull/5071) and
+[a bug report for dramatiq](https://github.com/Bogdanp/dramatiq/issues/932), both awaiting review.
 
 ## Limits
 
-- Not controlled: `uuid4`, `secrets` and `os.urandom`, asyncio scheduling, and differences in OS or
+- Not controlled: asyncio scheduling, races only a few instructions wide, and differences in OS or
   dependency versions between CI and your machine.
 - A pytest-randomly seed from CI is reused as a plain seed; its exact shuffle is not recreated.
 - The CI comparison looks at the error type only, so two different `AssertionError`s count as a match.
@@ -82,6 +129,7 @@ conditions and checks that the local failure looks the same.
 
 ```console
 pip install -e .
-pytest                                    # under a minute
+pytest                                    # about two minutes
 python benchmark/run.py --quick           # a few minutes
+python benchmark/dataset/run.py           # hours; needs Docker, and can be stopped and resumed
 ```
