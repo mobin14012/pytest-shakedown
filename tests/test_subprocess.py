@@ -1,10 +1,10 @@
 """These start real pytest subprocesses."""
 import pytest
 
-from shakedown.runner import Condition, Runner, ShakedownError
+from shakedown.runner import Condition, Runner, ShakedownError, NotReached
 
 SUITE = '''
-import datetime, os, random, socket, threading, time
+import datetime, os, random, secrets, socket, threading, time, unittest, uuid
 import pytest
 
 STATE = []
@@ -23,6 +23,15 @@ def test_thread():
     done = threading.Event()
     threading.Thread(target=done.set).start()
     assert done.wait(0.1)
+def test_uuid(): assert uuid.uuid4().bytes[0] > 8
+def test_secret(): assert secrets.randbelow(100) > 3
+def test_own_generator(): assert random.Random().random() > 0.03
+class TestCase(unittest.TestCase):
+    def setUp(self): self.value = random.random()
+    def test_rare(self): self.assertGreater(self.value, 0.03)
+@pytest.fixture
+def value(): return random.random()
+def test_fixture(value): assert value > 0.03
 def test_hang(): time.sleep(60)
 def test_exit(): os._exit(3)
 @pytest.mark.skip
@@ -54,6 +63,41 @@ def runner(tmp_path_factory):
 ])
 def test_condition_reaches_the_test(runner, test, condition, failed):
     assert runner.run(f"test_it.py::test_{test}", condition).failed is failed
+
+
+@pytest.mark.parametrize("test", ["uuid", "secret", "own_generator", "TestCase::test_rare", "fixture"])
+def test_swept_seed_fails_again_in_a_fresh_process(runner, test):
+    nodeid = "test_it.py::" + (test if "::" in test else f"test_{test}")
+    results = runner.sweep_seeds(nodeid, 0, 500)
+    failing = next(s for s, failed in results.items() if failed)
+    passing = next(s for s, failed in results.items() if not failed)
+    assert runner.run(nodeid, Condition(rng_seed=failing)).failed
+    assert not runner.run(nodeid, Condition(rng_seed=passing)).failed
+
+
+def test_slow_neighbour_is_not_a_failure(runner):
+    runner.timeout = 5
+    try:
+        with pytest.raises(NotReached):
+            runner.run("test_it.py::test_clean", Condition(after=("test_it.py::test_hang",)))
+    finally:
+        runner.timeout = 120
+
+
+def test_config_inside_the_tests_folder(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "pytest.ini").write_text("[pytest]")
+    (tmp_path / "tests" / "test_x.py").write_text("def test_x(): pass")
+    runner = Runner(tmp_path)
+    assert runner.collect(["tests/test_x.py"]) == ["tests/test_x.py::test_x"]
+    assert not runner.run("tests/test_x.py::test_x").failed
+
+
+def test_pytest_that_cannot_start_is_an_error(tmp_path):
+    (tmp_path / "test_x.py").write_text("def test_x(): pass")
+    (tmp_path / "pytest.ini").write_text("[pytest]\naddopts = --no-such-option")
+    with pytest.raises(NotReached, match="no-such-option"):
+        Runner(tmp_path).run("test_x.py::test_x")
 
 
 def test_hang_and_crash_count_as_failures(runner):

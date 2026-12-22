@@ -1,4 +1,4 @@
-"""Command line: scan, diagnose, run, demo."""
+"""Command line: scan, diagnose, run, login, demo."""
 from __future__ import annotations
 
 import argparse
@@ -53,10 +53,14 @@ def build_parser():
     def diagnose_options(p):
         p.add_argument("--confirm", type=_positive, default=10, help="runs per side to confirm (default 10)")
         p.add_argument("--seeds", type=_positive, default=20, help="random and hash seeds to try (default 20)")
+        p.add_argument("--sweep", type=_positive, default=500,
+                       help="more random seeds to try quickly in one process, for up to a "
+                            "quarter of --budget (default 500)")
         p.add_argument("--budget", type=float, default=600, help="time limit in seconds (default 600)")
         p.add_argument("--axes", type=_axes, help="only try these, comma separated: " + ",".join(AXES))
         p.add_argument("--all", action="store_true", help="keep going after a clear cause is found")
-        p.add_argument("--explain", metavar="MODEL", help="add a summary from this local Ollama model")
+        p.add_argument("--explain", metavar="AI", help="add a plain-English summary: ollama:MODEL (stays on this "
+                       "computer) or chatgpt[:MODEL] (sends the test's name and error to OpenAI)")
         p.add_argument("--html", default="shakedown-report.html", help="report file")
         p.add_argument("--json", help="also write the diagnosis as JSON")
         p.add_argument("--open", action="store_true", help="open the report in a browser")
@@ -81,6 +85,10 @@ def build_parser():
     p.add_argument("--copies", type=_positive, default=1)
     p.add_argument("--load", type=int, default=0)
     p.add_argument("--after", action="append", default=[], metavar="TEST")
+
+    p = sub.add_parser("login", help="sign in with ChatGPT, for --explain chatgpt")
+    p.add_argument("--status", action="store_true", help="only show whether you are signed in")
+    p.add_argument("--device", action="store_true", help="show a code to type in on another device")
 
     p = sub.add_parser("demo", help="diagnose built-in flaky tests, to see how it works")
     p.add_argument("test", nargs="?", default="order",
@@ -123,6 +131,7 @@ def _pick_case(path, test):
 def _diagnose(args, test, case, runner, suite=()):
     _log(f"diagnosing {test}")
     doctor = Doctor(runner, test, ci=case, confirm=args.confirm, seeds=args.seeds,
+                    sweep=args.sweep,
                     budget=args.budget, exhaustive=args.all, axes=args.axes, suite=suite, log=_log)
     result = doctor.diagnose()
     problem = None
@@ -170,6 +179,14 @@ def _run(args):
     return 1 if fails else 0
 
 
+def _login(args):
+    if args.status:
+        status = explain.chatgpt_status()
+        print(status or "Not signed in. Run `shakedown login`.")
+        return 0 if status else 1
+    return explain.chatgpt_login(args.device)
+
+
 def _demo(args):
     names = {"order": "test_prices.py::test_default_currency",
              "hash": "test_demo.py::test_tag_line", "rng": "test_demo.py::test_discount_code",
@@ -192,6 +209,8 @@ def main(argv=None):
             return _scan(args)
         if args.cmd == "run":
             return _run(args)
+        if args.cmd == "login":
+            return _login(args)
         if args.cmd == "demo":
             return _demo(args)
         test, case = args.test, None

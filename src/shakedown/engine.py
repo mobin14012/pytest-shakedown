@@ -6,10 +6,11 @@ different failure rates, in runs that were not used to pick those settings.
 from __future__ import annotations
 
 import os
+import random
 import time
 from dataclasses import asdict, dataclass, field
 
-from .runner import Condition, Runner
+from .runner import Condition, Runner, NotReached
 from .stats import fisher_greater
 
 ALPHA = 0.05
@@ -46,6 +47,7 @@ CLOCKS = [
     "2025-06-14T12:00:00+00:00",  # weekend
     "2025-06-11T00:00:30+00:00",  # just after midnight
 ]
+SHUFFLES = 8  # random orders of the whole suite to try
 ZONES = ["UTC0", "AAA+11", "BBB-13"]  # POSIX sign: +11 is west of Greenwich
 
 
@@ -156,10 +158,10 @@ def ddmin(items, triggers):
 
 class Doctor:
     def __init__(self, runner: Runner, nodeid, ci=None, confirm=10, screen=3, seeds=20,
-                 budget=600.0, exhaustive=False, axes=None, suite=(), log=lambda message: None):
+                 sweep=500, budget=600.0, exhaustive=False, axes=None, suite=(), log=lambda message: None):
         self.runner, self.nodeid, self.ci = runner, nodeid, ci
         self.confirm_n, self.screen_n, self.seeds = confirm, screen, seeds
-        self.budget, self.exhaustive, self.suite, self.log = budget, exhaustive, suite, log
+        self.sweep, self.budget, self.exhaustive, self.suite, self.log = sweep, budget, exhaustive, suite, log
         self.axes = list(axes or AXES)
         self.trials: list[Trial] = []
         self.causes: list[Cause] = []
@@ -170,11 +172,14 @@ class Doctor:
         trial = Trial(axis, phase, cond)
         self.trials.append(trial)
         for _ in range(n):
-            if time.monotonic() - self.started > self.budget:
-                raise OutOfBudget
-            trial.outcomes.append(self.runner.run(self.nodeid, cond))
+            self.add_run(trial)
         self.log(f"  {trial.fails}/{trial.n} failed  {cond.describe()}")
         return trial
+
+    def add_run(self, trial):
+        if time.monotonic() - self.started > self.budget:
+            raise OutOfBudget
+        trial.outcomes.append(self.runner.run(self.nodeid, trial.condition))
 
     def diagnose(self) -> Diagnosis:
         self.started = time.monotonic()
@@ -200,12 +205,21 @@ class Doctor:
 
     # -- deciding ----------------------------------------------------------
     def confirm(self, axis, high: Condition, low: Condition):
-        """Fresh runs only, so picking the most extreme screen result can't fool us."""
+        """Fresh runs only, so picking the most extreme screen result can't fool us.
+
+        The two sides alternate, so something that changes meanwhile (say, the
+        network going down) affects both instead of looking like a cause.
+        """
         self.log("  confirming with fresh runs")
-        failing = self.sample(axis, "confirm-fail", high, self.confirm_n)
-        if failing.fails == 0:
-            return None
-        passing = self.sample(axis, "confirm-pass", low, self.confirm_n)
+        failing, passing = Trial(axis, "confirm-fail", high), Trial(axis, "confirm-pass", low)
+        self.trials += [failing, passing]
+        for i in range(self.confirm_n):
+            for trial in (failing, passing):
+                self.add_run(trial)
+            if i == self.confirm_n // 2 and failing.fails <= passing.fails:
+                return None  # cannot become significant any more
+        for trial in (failing, passing):
+            self.log(f"  {trial.fails}/{trial.n} failed  {trial.condition.describe()}")
         p = fisher_greater(failing.fails, failing.n, passing.fails, passing.n)
         if p > ALPHA / len(AXES):  # Bonferroni: one test per axis
             return None
@@ -248,22 +262,35 @@ class Doctor:
         before = collected[:collected.index(self.nodeid)]
         known = set(others)
         ci_order = [n for n in (self.ci or {}).get("ran_before", []) if n in known]
+        # Shuffles matter because one test can clean up what another left behind.
+        rng = random.Random(0)
+        shuffled = [rng.sample(others, len(others)) for _ in range(SHUFFLES)]
         prefixes = []
-        for prefix in (ci_order, before, others):
+        for prefix in (ci_order, before, others, *shuffled):
             if prefix and prefix not in prefixes:
                 prefixes.append(prefix)
 
         # A test that always fails alone may instead *need* an earlier test.
         needs_setup = self.base.rate == 1
         for prefix in prefixes:
-            trial = self.sample("order", "screen", Condition(after=tuple(prefix)), self.screen_n)
+            runs = 1 if prefix in shuffled else self.screen_n
+            try:
+                trial = self.sample("order", "screen", Condition(after=tuple(prefix)), runs)
+            except NotReached as exc:
+                self.trials.pop()
+                self.skipped.append(f"order: {str(exc).splitlines()[0]}")
+                break
             if (trial.fails == trial.n) if needs_setup else (trial.rate <= self.base.rate):
                 continue
 
             def flips(subset):
                 cond = Condition(after=tuple(subset))
-                results = (self.sample("order", "screen", cond, 1).fails for _ in range(2))
-                return any(not f for f in results) if needs_setup else any(results)
+                try:
+                    results = [self.sample("order", "screen", cond, 1).fails for _ in range(2)]
+                except NotReached:
+                    self.trials.pop()
+                    return False
+                return not all(results) if needs_setup else any(results)
 
             self.log("  narrowing down which test matters")
             culprit = Condition(after=tuple(ddmin(prefix, flips)))
@@ -280,7 +307,18 @@ class Doctor:
         seeds = list(range(self.seeds))
         if self.ci and self.ci.get("randomly_seed") is not None:
             seeds.insert(0, self.ci["randomly_seed"])
-        return self.by_value("rng", [Condition(rng_seed=s) for s in seeds])
+        cause = self.by_value("rng", [Condition(rng_seed=s) for s in seeds])
+        if cause or len({t.fails for t in self.trials if t.axis == "rng" and t.phase == "screen"}) > 1:
+            return cause
+        # Rare failures need far more seeds than fresh processes can afford.
+        results = self.runner.sweep_seeds(self.nodeid, self.seeds, self.seeds + self.sweep,
+                                          seconds=self.budget / 4)
+        self.log(f"  swept {len(results)} more seeds in one process")
+        failing = next((s for s, failed in results.items() if failed), None)
+        passing = next((s for s, failed in results.items() if not failed), None)
+        if failing is None or passing is None:
+            return None
+        return self.confirm("rng", Condition(rng_seed=failing), Condition(rng_seed=passing))
 
     def _try_clock(self):
         if not self.runner.has["time_machine"]:

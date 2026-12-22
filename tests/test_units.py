@@ -1,4 +1,6 @@
 import json
+import os
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -6,7 +8,7 @@ import pytest
 
 from shakedown import ci, cli, explain, report
 from shakedown.engine import Doctor, ddmin
-from shakedown.runner import Condition, Outcome, ShakedownError
+from shakedown.runner import Condition, Outcome, ShakedownError, NotReached
 from shakedown.stats import fisher_greater, wilson
 
 
@@ -38,6 +40,9 @@ class FakeRunner:
     def collect(self, targets):
         return self.suite
 
+    def sweep_seeds(self, nodeid, start, stop, seconds):
+        return {s: self.fails(Condition(rng_seed=s)) for s in range(start, stop)}
+
     def run(self, nodeid, cond):
         self.runs += 1
         failed = self.fails(cond)
@@ -63,6 +68,15 @@ def test_two_polluters_are_both_named():
     d = diagnose(lambda c: {"t.py::t2", "t.py::t9"} <= set(c.after), suite=suite)
     assert d.causes[0].axis == "order"
     assert set(d.causes[0].failing.condition.after) == {"t.py::t2", "t.py::t9"}
+
+
+def test_polluter_hidden_by_a_later_cleaner():
+    def fails(c):  # t3 breaks things, t7 repairs them
+        order = list(c.after)
+        return "t.py::t3" in order and "t.py::t7" not in order[order.index("t.py::t3"):]
+
+    d = diagnose(fails, suite=[f"t.py::t{i}" for i in range(10)] + ["t.py::victim"])
+    assert d.causes[0].failing.condition.after == ("t.py::t3",)
 
 
 def test_test_that_needs_an_earlier_one():
@@ -92,6 +106,32 @@ def test_ci_order_is_tried_first():
     d = diagnose(lambda c: "t.py::b" in c.after, suite=suite, ci={"ran_before": ["t.py::b", "gone.py::x"]})
     first = next(t for t in d.trials if t.axis == "order")
     assert first.condition.after == ("t.py::b",)
+
+
+def test_rare_seed_is_found_by_the_sweep():
+    d = diagnose(lambda c: c.rng_seed == 321)
+    assert d.causes[0].failing.condition.rng_seed == 321
+
+
+def test_slow_suite_is_skipped_not_blamed():
+    class Slow(FakeRunner):
+        def run(self, nodeid, cond):
+            if cond.after:
+                raise NotReached("too slow")
+            return super().run(nodeid, cond)
+
+    d = Doctor(Slow(lambda c: False), "t.py::victim").diagnose()
+    assert not d.causes and "too slow" in d.skipped[0]
+
+
+def test_outage_during_confirmation_is_not_a_cause():
+    runs = []
+
+    def fails(cond):  # seed 0 fails once by accident; everything breaks later on
+        runs.append(cond)
+        return cond.hash_seed == 1 and runs.count(cond) == 1 or len(runs) > 24
+
+    assert not Doctor(FakeRunner(fails), "t.py::victim", axes=["hash"]).diagnose().causes
 
 
 def test_budget_stops_the_search():
@@ -211,10 +251,66 @@ def test_explain_talks_to_ollama():
     server = HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     d = diagnose(lambda c: c.hash_seed == 1)
+    url = f"http://127.0.0.1:{server.server_port}"
     try:
-        assert explain.explain(d, "m", f"http://127.0.0.1:{server.server_port}") == "m ok"
+        assert explain.ask_ollama(explain._prompt(d), "m", url) == "m ok"
     finally:
         server.shutdown()
         server.server_close()
     with pytest.raises(ShakedownError, match="Ollama"):
-        explain.explain(d, "m", f"http://127.0.0.1:{server.server_port}")
+        explain.ask_ollama("p", "m", url)
+
+
+FAKE_CODEX = """
+import pathlib, sys
+args = sys.argv[1:]
+if args[:2] == ["login", "status"]:
+    print("Logged in using ChatGPT", file=sys.stderr); sys.exit(MODE == "out")
+assert args[0] == "exec" and args[-1] == "-" and "read-only" in args
+prompt = sys.stdin.read()
+if MODE == "limit":
+    print("ERROR: You've hit your usage limit.", file=sys.stderr); sys.exit(1)
+pathlib.Path(args[args.index("--output-last-message") + 1]).write_text("Hash order. " + str("Test: t.py" in prompt))
+"""
+
+
+@pytest.fixture
+def fake_codex(tmp_path, monkeypatch):
+    def install(mode):
+        script = tmp_path / "fake.py"
+        script.write_text(f"MODE = {mode!r}\n" + FAKE_CODEX, encoding="utf-8")
+        if os.name == "nt":
+            exe = tmp_path / "codex.cmd"
+            exe.write_text(f'@"{sys.executable}" "{script}" %*\n')
+        else:
+            exe = tmp_path / "codex"
+            exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+            exe.chmod(0o755)
+        monkeypatch.setattr(explain.shutil, "which", lambda name: str(exe))
+    return install
+
+
+def test_chatgpt_explains(fake_codex):
+    fake_codex("ok")
+    d = diagnose(lambda c: c.hash_seed == 1)
+    assert explain.explain(d, "chatgpt") == "Hash order. True"
+    assert explain.explain(d, "chatgpt:some-model") == "Hash order. True"
+
+
+@pytest.mark.parametrize("mode, message", [("out", "shakedown login"), ("limit", "usage limit")])
+def test_chatgpt_problems_are_reported(fake_codex, mode, message):
+    fake_codex(mode)
+    with pytest.raises(ShakedownError, match=message):
+        explain.ask_chatgpt("hello")
+
+
+def test_chatgpt_without_codex(monkeypatch):
+    monkeypatch.setattr(explain.shutil, "which", lambda name: None)
+    with pytest.raises(ShakedownError, match="npm install"):
+        explain.chatgpt_status()
+
+
+@pytest.mark.parametrize("engine, model", [("llama3", "llama3"), ("ollama:qwen3:8b", "qwen3:8b")])
+def test_ollama_model_names(monkeypatch, engine, model):
+    monkeypatch.setattr(explain, "ask_ollama", lambda prompt, m: m)
+    assert explain.explain(diagnose(lambda c: c.hash_seed == 1), engine) == model

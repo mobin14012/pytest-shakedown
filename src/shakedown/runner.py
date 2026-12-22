@@ -17,6 +17,10 @@ class ShakedownError(Exception):
     """A problem the user has to fix; shown without a traceback."""
 
 
+class NotReached(ShakedownError):
+    """The run ended before the test itself began, so it says nothing about the test."""
+
+
 @dataclass(frozen=True)
 class Condition:
     """Everything that is deliberately changed for a run. Default: nothing."""
@@ -113,7 +117,7 @@ class Runner:
         if not self.has["pytest"]:
             raise ShakedownError(f"pytest is not installed for {self.python}")
 
-    def _spawn(self, targets, select, cond, out, collect_only=False):
+    def _spawn(self, targets, select, cond, out, collect_only=False, sweep=None, sweep_seconds=0):
         env = dict(os.environ)
         for name in ("PYTHONHASHSEED", "PYTEST_ADDOPTS"):
             env.pop(name, None)
@@ -127,8 +131,11 @@ class Runner:
         env["SHAKEDOWN_PROBE"] = json.dumps({
             "out": str(out), "select": select, "rng_seed": cond.rng_seed, "clock": cond.clock,
             "network": cond.network, "thread_delay": cond.thread_delay,
+            "victim": select[-1] if select else None,
+            "sweep": sweep, "sweep_seconds": sweep_seconds,
         })
-        cmd = [self.python, "-m", "pytest", "-q", "-p", "shakedown_probe",
+        # The explicit rootdir keeps test ids the same whichever files are named.
+        cmd = [self.python, "-m", "pytest", "-q", "--rootdir", str(self.project), "-p", "shakedown_probe",
                "-p", "no:cacheprovider", "-p", "no:randomly", "-p", "no:random_order"]
         # Neutralise project options that would hide or distort a single failure.
         if self.has["xdist"]:
@@ -143,10 +150,10 @@ class Runner:
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
 
-    def _finish(self, proc, out):
+    def _finish(self, proc, out, extra_time=0):
         """Return (probe result or None on timeout, console text)."""
         try:
-            text = proc.communicate(timeout=self.timeout)[0].decode("utf-8", "replace")
+            text = proc.communicate(timeout=self.timeout + extra_time)[0].decode("utf-8", "replace")
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
             return None, ""
@@ -176,18 +183,33 @@ class Runner:
             outs = [Path(tmp) / f"{i}.json" for i in range(cond.copies)]
             procs = [self._spawn(files, select, cond, out) for out in outs]
             try:
-                results = [self._finish(p, o) for p, o in zip(procs, outs)]
+                results = [(*self._finish(p, o), Path(f"{o}.started").exists())
+                           for p, o in zip(procs, outs)]
             finally:
                 for proc in procs:
                     if proc.poll() is None:
                         _kill_tree(proc)
-        outcomes = [self._outcome(nodeid, r, text) for r, text in results]
+        outcomes = [self._outcome(nodeid, *r) for r in results]
         return next((o for o in outcomes if o.failed), outcomes[0])
 
-    def _outcome(self, nodeid, result, text):
+    def sweep_seeds(self, nodeid, start, stop, seconds=60):
+        """Quickly try many random seeds in one process: {seed: failed}. Only a hint."""
+        self.runs += 1
+        with tempfile.TemporaryDirectory(prefix="shakedown-") as tmp:
+            out = Path(tmp) / "sweep.json"
+            proc = self._spawn([nodeid.split("::")[0]], [nodeid], Condition(), out,
+                               sweep=[start, stop], sweep_seconds=seconds)
+            result, _ = self._finish(proc, out, extra_time=seconds)
+        return {int(seed): failed for seed, failed in (result or {}).get("sweep", {}).items()}
+
+    def _outcome(self, nodeid, result, text, started):
         if result is None:
+            if not started:
+                raise NotReached(f"the tests before {nodeid} took over {self.timeout:g}s; raise --timeout")
             return Outcome(True, "Timeout", f"no result after {self.timeout:g}s")
         if not result:
+            if not started:
+                raise NotReached(f"pytest stopped before it reached {nodeid}:\n{text[-1500:]}")
             return Outcome(True, "Crash", text[-500:])
         entry = result["outcomes"].get(nodeid)
         if entry is None:

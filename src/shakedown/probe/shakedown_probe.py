@@ -14,18 +14,45 @@ import time
 import pytest
 
 CFG = json.loads(os.environ.get("SHAKEDOWN_PROBE", "{}"))
-RESULT = {"collected": [], "ran": [], "outcomes": {}, "collect_errors": []}
+RESULT = {"collected": [], "ran": [], "outcomes": {}, "collect_errors": [], "sweep": {}}
 _traveller = None
+_entropy = random.Random(0)  # stands in for the OS's randomness when a seed is set
+_real_seed = random.Random.seed
 
 
-def _seed():
-    seed = CFG.get("rng_seed")
+def _patch_entropy():
+    """Make generators that would seed themselves from the OS follow our seed."""
+
+    def seed(self, a=None, version=2):
+        _real_seed(self, _entropy.getrandbits(128) if a is None else a, version)
+
+    def urandom(size):
+        return _entropy.getrandbits(8 * size).to_bytes(size, "big") if size else b""
+
+    random.Random.seed = seed
+    os.urandom = random._urandom = urandom  # uuid4 and secrets come through here
+
+
+def _patch_numpy(numpy):
+    real = numpy.random.default_rng
+
+    def default_rng(seed=None):
+        return real(_entropy.getrandbits(128) if seed is None else seed)
+
+    default_rng.shakedown = True
+    numpy.random.default_rng = default_rng
+
+
+def _seed(seed):
     if seed is None:
         return
+    _real_seed(_entropy, seed)
     random.seed(seed)
     numpy = sys.modules.get("numpy")
-    if numpy is not None:
+    if numpy is not None and hasattr(numpy, "random"):
         numpy.random.seed(seed % 2**32)
+        if hasattr(numpy.random, "default_rng") and not hasattr(numpy.random.default_rng, "shakedown"):
+            _patch_numpy(numpy)
 
 
 def _is_local(host):
@@ -79,7 +106,9 @@ def _patch_threads(delay):
 
 
 def pytest_configure(config):
-    _seed()
+    if CFG.get("rng_seed") is not None or CFG.get("sweep"):
+        _patch_entropy()
+    _seed(CFG.get("rng_seed"))
     if CFG.get("network"):
         _patch_network(CFG["network"])
     if CFG.get("thread_delay"):
@@ -118,7 +147,36 @@ def pytest_runtest_setup(item):
             when = when.replace(tzinfo=datetime.timezone.utc)
         _traveller = time_machine.travel(when, tick=True)
         _traveller.start()
-    _seed()
+    _seed(CFG.get("rng_seed"))
+    if CFG.get("out") and item.nodeid == CFG.get("victim"):
+        open(CFG["out"] + ".started", "w").close()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    """Sweep mode: repeat one test under many seeds without leaving the process.
+
+    Fast but not isolated, so the result is only a hint; the engine confirms it
+    in fresh processes.
+    """
+    sweep = CFG.get("sweep")
+    if not sweep:
+        return None
+    from _pytest.runner import runtestprotocol
+
+    deadline = time.perf_counter() + CFG["sweep_seconds"]
+    for seed in range(*sweep):
+        if time.perf_counter() > deadline:
+            break
+        CFG["rng_seed"] = seed
+        if hasattr(item, "_initrequest"):
+            item._initrequest()
+        reports = runtestprotocol(item, log=False, nextitem=None)
+        failed = any(r.failed for r in reports)
+        RESULT["sweep"][seed] = failed
+        if len(set(RESULT["sweep"].values())) == 2:
+            break
+    return True
 
 
 def pytest_runtest_teardown(item, nextitem):

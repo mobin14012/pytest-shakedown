@@ -52,7 +52,7 @@ def text(d):
         lines += [f"  fix:   {ADVICE[cause.axis]}", "  reproduce it:",
                   f"    {command(d.nodeid, cause.failing.condition)}", ""]
     if d.explanation:
-        lines += ["In plain words (written by a local AI model):", d.explanation, ""]
+        lines += ["In plain words (written by AI):", d.explanation, ""]
     lines += [f"skipped {s}" for s in d.skipped]
     if d.out_of_budget:
         lines.append("Stopped at the time budget before trying everything. Raise it with --budget.")
@@ -116,7 +116,7 @@ def html(d):
                   f"<pre>{escape(f'{error.type}: {error.message}')}</pre></section>"]
     if d.explanation:
         parts.append("<h2>In plain words</h2>"
-                     f"<p>{escape(d.explanation)}</p><p class='dim'>Written by a local AI model from "
+                     f"<p>{escape(d.explanation)}</p><p class='dim'>Written by AI from "
                      "the results on this page.</p>")
     if d.ci:
         parts.append("<h2>The CI failure</h2><p>"

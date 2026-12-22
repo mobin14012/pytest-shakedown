@@ -1,0 +1,75 @@
+diff --git a/docs/source/changelog.rst b/docs/source/changelog.rst
+index c1823ee..4b04e5b 100644
+--- a/docs/source/changelog.rst
++++ b/docs/source/changelog.rst
+@@ -15,6 +15,8 @@ Fixed
+   broker, so a socket timeout while fetching, acking or nacking is reported
+   as a closed connection instead of an unexpected error.
+   (`#894`_, `#895`_, `@HardMax71`_, `@LincolnPuzey`_)
++* Fixed a race in the stub rate limiter backend that made ``Barrier.wait``
++  time out when the last party arrived just before another started waiting.
+ 
+ .. _#894: https://github.com/Bogdanp/dramatiq/issues/894
+ .. _#895: https://github.com/Bogdanp/dramatiq/pull/895
+diff --git a/dramatiq/rate_limits/backends/stub.py b/dramatiq/rate_limits/backends/stub.py
+index d5b8d33..45209c6 100644
+--- a/dramatiq/rate_limits/backends/stub.py
++++ b/dramatiq/rate_limits/backends/stub.py
+@@ -71,14 +71,18 @@ class StubBackend(RateLimiterBackend):
+             return self._put(key, value, ttl)
+ 
+     def wait(self, key, timeout):
+-        cond = self.conditions[key]
+-        with cond:
+-            return cond.wait(timeout=timeout / 1000)
++        with self.mutex:
++            # The notification may have been sent before this call, so check for
++            # it instead of only waiting for the next one.
++            return self.conditions[key].wait_for(
++                lambda: self._get(key) is not None,
++                timeout=timeout / 1000,
++            )
+ 
+     def wait_notify(self, key, ttl):
+-        cond = self.conditions[key]
+-        with cond:
+-            cond.notify_all()
++        with self.mutex:
++            self._put(key, True, ttl)
++            self.conditions[key].notify_all()
+ 
+     def _get(self, key, *, default=None):
+         value, expiration = self.db.get(key, (None, None))
+diff --git a/tests/test_barrier.py b/tests/test_barrier.py
+index ba4bd44..9cf7b13 100644
+--- a/tests/test_barrier.py
++++ b/tests/test_barrier.py
+@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
+ import pytest
+ 
+ from dramatiq.rate_limits import Barrier
++from dramatiq.rate_limits.backends import StubBackend
+ 
+ 
+ def test_barrier(rate_limiter_backend):
+@@ -60,3 +61,20 @@ def test_barriers_can_timeout(rate_limiter_backend):
+         assert not barrier.wait(timeout=1000)
+     except NotImplementedError:
+         pytest.skip("Waiting is not supported under this backend.")
++
++
++def test_stub_barrier_does_not_miss_early_notification():
++    # Given a backend where the last party arrives just before the first one starts waiting
++    class SlowToWaitBackend(StubBackend):
++        def wait(self, key, timeout):
++            assert last_party.wait(block=False)
++            return super().wait(key, timeout)
++
++    backend = SlowToWaitBackend()
++    first_party = Barrier(backend, "early-notification", ttl=30000)
++    last_party = Barrier(backend, "early-notification", ttl=30000)
++    assert first_party.create(parties=2)
++
++    # When the first party waits
++    # Then it should still find out that the barrier was reached
++    assert first_party.wait(timeout=1000)
