@@ -119,13 +119,15 @@ def grade(result):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--split", choices=["dev", "test"], default="test")
-    parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--budget", type=float, default=300)
     parser.add_argument("--order-sample", type=int, default=100)
     parser.add_argument("--work", type=Path, default=Path.home() / ".cache" / "shakedown-dataset")
     parser.add_argument("--csv", type=Path)
+    parser.add_argument("--minutes", type=float, help="start no new case after this; run again to resume")
     args = parser.parse_args()
 
+    # Built from the tool's code as it is now: don't change it between resumed runs.
     subprocess.run(["docker", "build", "-q", "-t", IMAGE, "-f", str(HERE / "Dockerfile"),
                     str(HERE.parent.parent)], check=True)
     # Create the shared download cache up front: parallel first use of a volume can clash.
@@ -134,8 +136,13 @@ def main():
     cases = [c for c in load(args.work, args.order_sample) if c["split"] == args.split]
     folder = args.work / "results" / args.split
     folder.mkdir(parents=True, exist_ok=True)
+    stop = time.monotonic() + args.minutes * 60 if args.minutes else float("inf")
     with ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(lambda c: run(c, args.budget, folder), cases))
+        results = list(pool.map(
+            lambda c: run(c, args.budget, folder) if time.monotonic() < stop else None, cases))
+    if None in results:
+        print(f"{results.count(None)} of {len(results)} cases left")
+        return
 
     print(f"\n{'cause':<22}{'correct':>9}{'wrong':>9}{'dont-know':>11}{'broken-now':>12}{'not-runnable':>14}")
     grades = ["correct", "wrong", "dont-know", "broken-now", "not-runnable"]

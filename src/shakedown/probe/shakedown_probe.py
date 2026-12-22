@@ -10,21 +10,50 @@ import random
 import sys
 import threading
 import time
+import weakref
 
 import pytest
 
 CFG = json.loads(os.environ.get("SHAKEDOWN_PROBE", "{}"))
 RESULT = {"collected": [], "ran": [], "outcomes": {}, "collect_errors": [], "sweep": {}}
 _traveller = None
+_entropy_seed = 0
 _entropy = random.Random(0)  # stands in for the OS's randomness when a seed is set
 _real_seed = random.Random.seed
+_generators = []  # weak references to generators that asked the OS for a seed
+_created = 0
+
+
+def _next_seed():
+    global _created
+    _created += 1
+    return _entropy_seed * 1_000_003 + _created
+
+
+def _reseed_generators():
+    """Restart long-lived generators, as if this process had only just made them.
+
+    Libraries like Hypothesis create one generator and keep it. Without this, a
+    seed would mean something else in a sweep than in a fresh process.
+    """
+    global _created
+    _created = 0
+    _generators[:] = [ref for ref in _generators if ref() is not None]
+    for ref in _generators:
+        generator = ref()
+        if generator is not None:
+            _real_seed(generator, _next_seed())
 
 
 def _patch_entropy():
     """Make generators that would seed themselves from the OS follow our seed."""
 
     def seed(self, a=None, version=2):
-        _real_seed(self, _entropy.getrandbits(128) if a is None else a, version)
+        if a is None:
+            a = _next_seed()
+            if not any(ref() is self for ref in _generators):
+                _generators.append(weakref.ref(self))
+        _real_seed(self, a, version)
 
     def urandom(size):
         return _entropy.getrandbits(8 * size).to_bytes(size, "big") if size else b""
@@ -44,9 +73,12 @@ def _patch_numpy(numpy):
 
 
 def _seed(seed):
+    global _entropy_seed
     if seed is None:
         return
+    _entropy_seed = seed
     _real_seed(_entropy, seed)
+    _reseed_generators()
     random.seed(seed)
     numpy = sys.modules.get("numpy")
     if numpy is not None and hasattr(numpy, "random"):

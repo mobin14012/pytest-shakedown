@@ -26,6 +26,11 @@ def test_thread():
 def test_uuid(): assert uuid.uuid4().bytes[0] > 8
 def test_secret(): assert secrets.randbelow(100) > 3
 def test_own_generator(): assert random.Random().random() > 0.03
+KEPT = []
+def test_kept_generator():
+    if not KEPT: KEPT.append(random.Random())
+    assert KEPT[0].random() > 0.03
+def test_generators_differ(): assert random.Random().random() != random.Random().random()
 class TestCase(unittest.TestCase):
     def setUp(self): self.value = random.random()
     def test_rare(self): self.assertGreater(self.value, 0.03)
@@ -50,6 +55,7 @@ def runner(tmp_path_factory):
     ("clean", Condition(), False),
     ("clean", Condition(after=("test_it.py::test_pollute",)), True),
     ("seed", Condition(rng_seed=0), False),
+    ("generators_differ", Condition(rng_seed=7), False),
     ("year", Condition(clock="1999-05-05T10:00:00"), False),
     ("year", Condition(), True),
     ("zone", Condition(tz="BBB-13"), False),
@@ -65,7 +71,7 @@ def test_condition_reaches_the_test(runner, test, condition, failed):
     assert runner.run(f"test_it.py::test_{test}", condition).failed is failed
 
 
-@pytest.mark.parametrize("test", ["uuid", "secret", "own_generator", "TestCase::test_rare", "fixture"])
+@pytest.mark.parametrize("test", ["uuid", "secret", "own_generator", "kept_generator", "TestCase::test_rare", "fixture"])
 def test_swept_seed_fails_again_in_a_fresh_process(runner, test):
     nodeid = "test_it.py::" + (test if "::" in test else f"test_{test}")
     results = runner.sweep_seeds(nodeid, 0, 500)
