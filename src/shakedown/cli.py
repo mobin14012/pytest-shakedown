@@ -1,0 +1,207 @@
+"""Command line: scan, diagnose, run, demo."""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import tempfile
+import webbrowser
+from pathlib import Path
+
+from . import __version__, ci, explain, report
+from .engine import AXES, Doctor
+from .runner import Condition, Runner, ShakedownError
+
+
+def _log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def _positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def _axes(value):
+    names = value.split(",")
+    unknown = [n for n in names if n not in AXES]
+    if unknown:
+        raise argparse.ArgumentTypeError(f"unknown: {', '.join(unknown)}; choose from {', '.join(AXES)}")
+    return names
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="shakedown", description="Makes flaky pytest tests fail on demand, and shows why.")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("scan", help="find proven flakes in a repo's GitHub Actions history")
+    p.add_argument("repo", metavar="OWNER/REPO")
+    p.add_argument("--pages", type=_positive, default=3, help="pages of 100 runs to search (default 3)")
+    p.add_argument("--max-jobs", type=_positive, default=40, help="failed job logs to read (default 40)")
+    p.add_argument("-o", "--output", default="shakedown-cases.json")
+
+    def project_options(p):
+        p.add_argument("--project", default=".", help="folder to run pytest in (default: here)")
+        p.add_argument("--python", help="the project's Python interpreter (default: this one)")
+        p.add_argument("--timeout", type=float, default=120, help="seconds before a run counts as hung")
+
+    def diagnose_options(p):
+        p.add_argument("--confirm", type=_positive, default=10, help="runs per side to confirm (default 10)")
+        p.add_argument("--seeds", type=_positive, default=20, help="random and hash seeds to try (default 20)")
+        p.add_argument("--budget", type=float, default=600, help="time limit in seconds (default 600)")
+        p.add_argument("--axes", type=_axes, help="only try these, comma separated: " + ",".join(AXES))
+        p.add_argument("--all", action="store_true", help="keep going after a clear cause is found")
+        p.add_argument("--explain", metavar="MODEL", help="add a summary from this local Ollama model")
+        p.add_argument("--html", default="shakedown-report.html", help="report file")
+        p.add_argument("--json", help="also write the diagnosis as JSON")
+        p.add_argument("--open", action="store_true", help="open the report in a browser")
+
+    p = sub.add_parser("diagnose", help="find out what makes a test fail")
+    p.add_argument("test", nargs="?", help="pytest id; default: the top test in --cases")
+    p.add_argument("--cases", help="file from `shakedown scan`: replay that CI failure's conditions")
+    p.add_argument("--suite", nargs="*", default=[], help="paths to look for interfering tests in")
+    project_options(p)
+    diagnose_options(p)
+
+    p = sub.add_parser("run", help="run a test under exact conditions (used to reproduce a report)")
+    p.add_argument("test")
+    p.add_argument("--times", type=_positive, default=10)
+    project_options(p)
+    p.add_argument("--hash-seed", type=int)
+    p.add_argument("--rng-seed", type=int)
+    p.add_argument("--clock", help="ISO date and time")
+    p.add_argument("--tz")
+    p.add_argument("--network", help="'block', or seconds of latency")
+    p.add_argument("--thread-delay", type=float)
+    p.add_argument("--copies", type=_positive, default=1)
+    p.add_argument("--load", type=int, default=0)
+    p.add_argument("--after", action="append", default=[], metavar="TEST")
+
+    p = sub.add_parser("demo", help="diagnose built-in flaky tests, to see how it works")
+    p.add_argument("test", nargs="?", default="order",
+                   choices=["order", "hash", "rng", "clock", "threads", "copies"])
+    diagnose_options(p)
+    return parser
+
+
+def _scan(args):
+    result = ci.scan(args.repo, args.pages, args.max_jobs, log=_log)
+    Path(args.output).write_text(json.dumps(result, indent=1), encoding="utf-8")
+    if result["unreadable"]:
+        print(f"{result['unreadable']} logs could not be read (GitHub deletes them after a while).")
+    if not result["tests"]:
+        print(f"No flaky pytest tests found in {result['jobs_read']} failed jobs that later passed.")
+        return 1
+    print(f"\n{len(result['tests'])} flaky test(s): failed, then passed on the same commit\n")
+    for t in result["tests"][:25]:
+        print(f"{t['count']:>4}x  {t['test']}\n       {(t['failures'][0]['message'] or '')[:100]}")
+    print(f"\nSaved to {args.output}. In a checkout of the project, run:"
+          f"\n  shakedown diagnose --cases {args.output}")
+    return 0
+
+
+def _pick_case(path, test):
+    try:
+        cases = json.loads(Path(path).read_text(encoding="utf-8"))["tests"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ShakedownError(f"cannot read cases from {path}: {exc}") from exc
+    for case in cases:
+        if test in (None, case["test"]):
+            return case["test"], case["failures"][0]
+    # CI may have tested an installed copy, under a different folder.
+    for case in cases if test else ():
+        if case["test"].rsplit("/", 1)[-1] == test.rsplit("/", 1)[-1]:
+            return test, case["failures"][0]
+    raise ShakedownError(f"{test} is not in {path}" if test else f"{path} lists no tests")
+
+
+def _diagnose(args, test, case, runner, suite=()):
+    _log(f"diagnosing {test}")
+    doctor = Doctor(runner, test, ci=case, confirm=args.confirm, seeds=args.seeds,
+                    budget=args.budget, exhaustive=args.all, axes=args.axes, suite=suite, log=_log)
+    result = doctor.diagnose()
+    problem = None
+    if args.explain:
+        try:
+            result.explanation = explain.explain(result, args.explain)
+        except ShakedownError as exc:
+            problem = exc  # the diagnosis is still worth showing
+    print(report.text(result))
+    page = Path(args.html).resolve()
+    page.write_text(report.html(result), encoding="utf-8")
+    print(f"report: {page}")
+    if args.json:
+        Path(args.json).write_text(json.dumps(result.to_dict(), indent=1), encoding="utf-8")
+    if args.open:
+        webbrowser.open(page.as_uri())
+    if problem:
+        _log(f"warning: {problem}")
+    return 0 if result.causes else 1
+
+
+def _run(args):
+    if args.network not in (None, "block"):
+        try:
+            float(args.network)
+        except ValueError:
+            raise ShakedownError("--network takes 'block' or a number of seconds") from None
+    condition = Condition(
+        hash_seed=args.hash_seed, rng_seed=args.rng_seed, clock=args.clock, tz=args.tz,
+        network=args.network, thread_delay=args.thread_delay, copies=args.copies, load=args.load,
+        after=tuple(args.after))
+    runner = Runner(args.project, args.python, args.timeout)
+    if args.clock and not runner.has["time_machine"]:
+        raise ShakedownError("--clock needs time-machine in the project's environment")
+    print(f"{args.test}\n{condition.describe()}")
+    fails, last = 0, None
+    for _ in range(args.times):
+        outcome = runner.run(args.test, condition)
+        print("F" if outcome.failed else ".", end="", flush=True)
+        if outcome.failed:
+            fails, last = fails + 1, outcome
+    print(f"\nfailed {fails}/{args.times}")
+    if last:
+        print(f"{last.type}: {last.message}")
+    return 1 if fails else 0
+
+
+def _demo(args):
+    names = {"order": "test_prices.py::test_default_currency",
+             "hash": "test_demo.py::test_tag_line", "rng": "test_demo.py::test_discount_code",
+             "clock": "test_demo.py::test_next_month", "threads": "test_demo.py::test_worker_result",
+             "copies": "test_demo.py::test_server_port"}
+    with tempfile.TemporaryDirectory(prefix="shakedown-demo-") as tmp:
+        project = Path(tmp) / "demo"
+        shutil.copytree(Path(__file__).parent / "demo_project", project,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        return _diagnose(args, names[args.test], None, Runner(project))
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    args = build_parser().parse_args(argv)
+    try:
+        if args.cmd == "scan":
+            return _scan(args)
+        if args.cmd == "run":
+            return _run(args)
+        if args.cmd == "demo":
+            return _demo(args)
+        test, case = args.test, None
+        if args.cases:
+            test, case = _pick_case(args.cases, args.test)
+        elif not test:
+            raise ShakedownError("name a test, or pass --cases")
+        return _diagnose(args, test, case, Runner(args.project, args.python, args.timeout), args.suite)
+    except ShakedownError as exc:
+        _log(f"error: {exc}")
+        return 2
+    except KeyboardInterrupt:
+        return 130

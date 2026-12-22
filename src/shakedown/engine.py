@@ -1,0 +1,307 @@
+"""The diagnosis: screen many conditions cheaply, then confirm on fresh runs.
+
+A cause is only claimed when two settings of the *same* knob give significantly
+different failure rates, in runs that were not used to pick those settings.
+"""
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import asdict, dataclass, field
+
+from .runner import Condition, Runner
+from .stats import fisher_greater
+
+ALPHA = 0.05
+
+AXES = {
+    "order": "Test-order dependence",
+    "hash": "Hash-order dependence",
+    "rng": "Unseeded randomness",
+    "clock": "Date or time of day",
+    "tz": "Timezone",
+    "network": "Live network dependence",
+    "threads": "Thread timing (race)",
+    "copies": "Shared resource (parallel runs collide)",
+    "load": "Slow machine (CPU load)",
+}
+
+ADVICE = {
+    "order": "State leaks between tests (globals, os.environ, files, caches). Reset it in a fixture.",
+    "hash": "Something relies on set order or hash(). Sort before comparing.",
+    "rng": "Seed the generator in the test, or assert properties that hold for every value.",
+    "clock": "The code reads the real clock. Pass the time in, or freeze it in the test.",
+    "tz": "Local and UTC times are mixed. Use timezone-aware datetimes throughout.",
+    "network": "The test reaches a real server. Replace it with a stub or a local server.",
+    "threads": "The test assumes a thread finishes in time. Wait on join() or an Event, not sleep().",
+    "copies": "Copies share a file, port or directory. Use tmp_path, or bind to port 0.",
+    "load": "The test has a time limit that a busy machine misses. Wait for the event, not the clock.",
+}
+
+ORDINARY_CLOCK = "2025-06-11T12:00:00+00:00"  # a dull Wednesday noon
+CLOCKS = [
+    "2024-02-29T12:00:00+00:00",  # leap day
+    "2025-12-31T23:59:59+00:00",  # year rolls over during the test
+    "2025-01-31T12:00:00+00:00",  # "same day next month" does not exist
+    "2025-06-14T12:00:00+00:00",  # weekend
+    "2025-06-11T00:00:30+00:00",  # just after midnight
+]
+ZONES = ["UTC0", "AAA+11", "BBB-13"]  # POSIX sign: +11 is west of Greenwich
+
+
+@dataclass
+class Trial:
+    """All runs made under one condition, in one phase."""
+
+    axis: str
+    phase: str  # baseline, screen, confirm-fail, confirm-pass
+    condition: Condition
+    outcomes: list = field(default_factory=list)
+
+    @property
+    def n(self):
+        return len(self.outcomes)
+
+    @property
+    def fails(self):
+        return sum(o.failed for o in self.outcomes)
+
+    @property
+    def rate(self):
+        return self.fails / self.n if self.n else 0.0
+
+
+@dataclass
+class Cause:
+    axis: str
+    failing: Trial
+    passing: Trial
+    p_value: float
+    matches_ci: bool | None  # None: no CI failure to compare with
+
+    @property
+    def title(self):
+        return AXES[self.axis]
+
+
+@dataclass
+class Diagnosis:
+    nodeid: str
+    project: str
+    trials: list
+    causes: list
+    skipped: list
+    runs: int
+    seconds: float
+    out_of_budget: bool
+    ci: dict | None = None
+    explanation: str | None = None
+
+    @property
+    def baseline(self):
+        return self.trials[0]
+
+    @property
+    def verdict(self):
+        if self.causes:
+            return "cause-found"
+        base = self.baseline
+        if base.fails == base.n:
+            return "always-fails"
+        return "flaky-unexplained" if base.fails else "not-reproduced"
+
+    def to_dict(self):
+        def trial(t):
+            return {"axis": t.axis, "phase": t.phase, "condition": asdict(t.condition),
+                    "description": t.condition.describe(), "runs": t.n, "failures": t.fails,
+                    "errors": sorted({o.type for o in t.outcomes if o.type})}
+
+        return {
+            "schema": 1, "test": self.nodeid, "project": self.project, "verdict": self.verdict,
+            "causes": [{"axis": c.axis, "title": c.title, "p_value": c.p_value,
+                        "matches_ci": c.matches_ci, "failing": trial(c.failing),
+                        "passing": trial(c.passing),
+                        "reproduce": ["shakedown", "run", self.nodeid, *c.failing.condition.flags()]}
+                       for c in self.causes],
+            "trials": [trial(t) for t in self.trials], "skipped": self.skipped,
+            "runs": self.runs, "seconds": round(self.seconds, 1),
+            "out_of_budget": self.out_of_budget, "ci": self.ci, "explanation": self.explanation,
+        }
+
+
+class OutOfBudget(Exception):
+    pass
+
+
+def ddmin(items, triggers):
+    """Smallest sublist for which `triggers` still holds (Zeller's ddmin)."""
+    parts = 2
+    while len(items) >= 2:
+        size = -(-len(items) // parts)
+        chunks = [items[i:i + size] for i in range(0, len(items), size)]
+        for i, chunk in enumerate(chunks):
+            if triggers(chunk):
+                items, parts = chunk, 2
+                break
+            rest = [x for j, c in enumerate(chunks) if j != i for x in c]
+            if len(chunks) > 2 and triggers(rest):
+                items, parts = rest, max(parts - 1, 2)
+                break
+        else:
+            if parts >= len(items):
+                break
+            parts = min(parts * 2, len(items))
+    return items
+
+
+class Doctor:
+    def __init__(self, runner: Runner, nodeid, ci=None, confirm=10, screen=3, seeds=20,
+                 budget=600.0, exhaustive=False, axes=None, suite=(), log=lambda message: None):
+        self.runner, self.nodeid, self.ci = runner, nodeid, ci
+        self.confirm_n, self.screen_n, self.seeds = confirm, screen, seeds
+        self.budget, self.exhaustive, self.suite, self.log = budget, exhaustive, suite, log
+        self.axes = list(axes or AXES)
+        self.trials: list[Trial] = []
+        self.causes: list[Cause] = []
+        self.skipped: list[str] = []
+
+    # -- running -----------------------------------------------------------
+    def sample(self, axis, phase, cond, n):
+        trial = Trial(axis, phase, cond)
+        self.trials.append(trial)
+        for _ in range(n):
+            if time.monotonic() - self.started > self.budget:
+                raise OutOfBudget
+            trial.outcomes.append(self.runner.run(self.nodeid, cond))
+        self.log(f"  {trial.fails}/{trial.n} failed  {cond.describe()}")
+        return trial
+
+    def diagnose(self) -> Diagnosis:
+        self.started = time.monotonic()
+        out_of_budget = False
+        try:
+            self.log("baseline")
+            self.base = self.sample("baseline", "baseline", Condition(), self.confirm_n)
+            for axis in self.axes:
+                self.log(AXES[axis].lower())
+                cause = getattr(self, f"_try_{axis}")()
+                if cause:
+                    self.causes.append(cause)
+                    clean = cause.failing.rate == 1 and cause.passing.rate == 0
+                    if clean and cause.matches_ci is not False and not self.exhaustive:
+                        break
+        except OutOfBudget:
+            out_of_budget = True
+            self.log("time budget used up")
+        self.causes.sort(key=lambda c: (c.matches_ci is False, c.p_value))
+        return Diagnosis(self.nodeid, str(self.runner.project), self.trials, self.causes,
+                         self.skipped, self.runner.runs, time.monotonic() - self.started,
+                         out_of_budget, self.ci)
+
+    # -- deciding ----------------------------------------------------------
+    def confirm(self, axis, high: Condition, low: Condition):
+        """Fresh runs only, so picking the most extreme screen result can't fool us."""
+        self.log("  confirming with fresh runs")
+        failing = self.sample(axis, "confirm-fail", high, self.confirm_n)
+        if failing.fails == 0:
+            return None
+        passing = self.sample(axis, "confirm-pass", low, self.confirm_n)
+        p = fisher_greater(failing.fails, failing.n, passing.fails, passing.n)
+        if p > ALPHA / len(AXES):  # Bonferroni: one test per axis
+            return None
+        return Cause(axis, failing, passing, p, self.same_as_ci(failing))
+
+    def same_as_ci(self, trial):
+        if not self.ci or not self.ci.get("error_type"):
+            return None
+        return any(o.failed and o.type == self.ci["error_type"] for o in trial.outcomes)
+
+    def by_rate(self, axis, conditions):
+        """Axes where the same setting can pass or fail: compare failure rates."""
+        trials = [self.sample(axis, "screen", c, self.screen_n) for c in conditions]
+        trials.append(self.base)
+        high = max(trials, key=lambda t: t.rate)
+        low = min(trials, key=lambda t: t.rate)
+        if high.rate == low.rate:
+            return None
+        return self.confirm(axis, high.condition, low.condition)
+
+    def by_value(self, axis, conditions):
+        """Axes where one value should fix the result: look for a pass and a fail."""
+        failed = passed = None
+        for cond in conditions:
+            if self.sample(axis, "screen", cond, 1).fails:
+                failed = failed or cond
+            else:
+                passed = passed or cond
+            if failed and passed:
+                return self.confirm(axis, failed, passed)
+        return None
+
+    # -- the axes ----------------------------------------------------------
+    def _try_order(self):
+        collected = self.runner.collect(self.suite)
+        if self.nodeid not in collected:
+            self.skipped.append("order: the test is not part of the collected suite")
+            return None
+        others = [n for n in collected if n != self.nodeid]
+        before = collected[:collected.index(self.nodeid)]
+        known = set(others)
+        ci_order = [n for n in (self.ci or {}).get("ran_before", []) if n in known]
+        prefixes = []
+        for prefix in (ci_order, before, others):
+            if prefix and prefix not in prefixes:
+                prefixes.append(prefix)
+
+        # A test that always fails alone may instead *need* an earlier test.
+        needs_setup = self.base.rate == 1
+        for prefix in prefixes:
+            trial = self.sample("order", "screen", Condition(after=tuple(prefix)), self.screen_n)
+            if (trial.fails == trial.n) if needs_setup else (trial.rate <= self.base.rate):
+                continue
+
+            def flips(subset):
+                cond = Condition(after=tuple(subset))
+                results = (self.sample("order", "screen", cond, 1).fails for _ in range(2))
+                return any(not f for f in results) if needs_setup else any(results)
+
+            self.log("  narrowing down which test matters")
+            culprit = Condition(after=tuple(ddmin(prefix, flips)))
+            pair = (Condition(), culprit) if needs_setup else (culprit, Condition())
+            cause = self.confirm("order", *pair)
+            if cause:
+                return cause
+        return None
+
+    def _try_hash(self):
+        return self.by_value("hash", [Condition(hash_seed=s) for s in range(self.seeds)])
+
+    def _try_rng(self):
+        seeds = list(range(self.seeds))
+        if self.ci and self.ci.get("randomly_seed") is not None:
+            seeds.insert(0, self.ci["randomly_seed"])
+        return self.by_value("rng", [Condition(rng_seed=s) for s in seeds])
+
+    def _try_clock(self):
+        if not self.runner.has["time_machine"]:
+            self.skipped.append("clock: install time-machine in the project's environment")
+            return None
+        clocks = [ORDINARY_CLOCK, *CLOCKS]
+        if self.ci and self.ci.get("failed_at"):
+            clocks.insert(0, self.ci["failed_at"])
+        return self.by_value("clock", [Condition(clock=c) for c in clocks])
+
+    def _try_tz(self):
+        return self.by_rate("tz", [Condition(tz=z) for z in ZONES])
+
+    def _try_network(self):
+        return self.by_rate("network", [Condition(network="block"), Condition(network="2")])
+
+    def _try_threads(self):
+        return self.by_rate("threads", [Condition(thread_delay=0.3)])
+
+    def _try_copies(self):
+        return self.by_rate("copies", [Condition(copies=4)])
+
+    def _try_load(self):
+        return self.by_rate("load", [Condition(load=2 * (os.cpu_count() or 2))])
