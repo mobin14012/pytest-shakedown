@@ -18,7 +18,9 @@ CAUSE: Unseeded randomness
     shakedown run tests/cover/test_stateful.py::test_one_of_bundle_and_other... --rng-seed 102
 ```
 
-(Shortened; run with `--axes rng --sweep 5000 --budget 3600`. The cause and a fix are in the
+The fix was [reviewed and merged by a Hypothesis maintainer](https://github.com/HypothesisWorks/hypothesis/pull/5071).
+
+(Shortened; run with `--axes rng --sweep 5000 --budget 3600`. The cause and the fix are explained in the
 [field study](field-study/README.md).)
 
 ![The HTML report for that test](docs/report.png)
