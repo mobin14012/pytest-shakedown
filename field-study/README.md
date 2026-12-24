@@ -48,7 +48,7 @@ CPU load.
 
 ## Status
 
-As of 23 December 2026, both are awaiting a reply:
+As of 24 December 2026:
 
-- Hypothesis: [pull request 5071](https://github.com/HypothesisWorks/hypothesis/pull/5071)
-- dramatiq: [issue 932](https://github.com/Bogdanp/dramatiq/issues/932)
+- Hypothesis: [pull request 5071](https://github.com/HypothesisWorks/hypothesis/pull/5071), merged on 24 December 2026
+- dramatiq: [issue 932](https://github.com/Bogdanp/dramatiq/issues/932), awaiting a reply
