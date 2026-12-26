@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import random
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 from .runner import Condition, Runner, NotReached
 from .stats import fisher_greater
@@ -24,6 +24,7 @@ AXES = {
     "network": "Live network dependence",
     "threads": "Thread timing (race)",
     "copies": "Shared resource (parallel runs collide)",
+    "pauses": "Timing (race or tight time limit)",
     "load": "Slow machine (CPU load)",
 }
 
@@ -36,6 +37,8 @@ ADVICE = {
     "network": "The test reaches a real server. Replace it with a stub or a local server.",
     "threads": "The test assumes a thread finishes in time. Wait on join() or an Event, not sleep().",
     "copies": "Copies share a file, port or directory. Use tmp_path, or bind to port 0.",
+    "pauses": "A short pause at the start of this function is enough to break the test. Look at what another "
+              "thread, process or timer can do just before it runs.",
     "load": "The test has a time limit that a busy machine misses. Wait for the event, not the clock.",
 }
 
@@ -47,6 +50,7 @@ CLOCKS = [
     "2025-06-14T12:00:00+00:00",  # weekend
     "2025-06-11T00:00:30+00:00",  # just after midnight
 ]
+PAUSE_GROUP = 8  # functions slowed down together while searching
 SHUFFLES = 8  # random orders of the whole suite to try
 ZONES = ["UTC0", "AAA+11", "BBB-13"]  # POSIX sign: +11 is west of Greenwich
 
@@ -345,6 +349,32 @@ class Doctor:
         if not self.sample("copies", "screen", together, self.screen_n).fails:
             return None
         return self.confirm("copies", together, in_turn)
+
+    def _try_pauses(self):
+        if self.base.rate == 1:
+            return None
+        calls = self.runner.calls(self.nodeid)
+        if not calls:
+            self.skipped.append("pauses: the test calls no function of the project")
+            return None
+
+        def breaks(points):
+            cond = Condition(pause_at=tuple(points))
+            return all(self.sample("pauses", "screen", cond, 1).fails for _ in range(2))
+
+        # Slowing both sides of a race equally hides it, and the two sides are
+        # usually called close together. So put neighbours in different groups.
+        groups = -(-len(calls) // PAUSE_GROUP)
+        for group in (calls[i::groups] for i in range(groups)):
+            if breaks(group):
+                self.log("  narrowing down which function matters")
+                culprit = Condition(pause_at=tuple(ddmin(group, breaks)))
+                # Watching for the function also takes time. A pause of 0 seconds
+                # keeps that the same on both sides.
+                cause = self.confirm("pauses", culprit, replace(culprit, pause=0))
+                if cause:
+                    return cause
+        return None
 
     def _try_load(self):
         return self.by_rate("load", [Condition(load=2 * (os.cpu_count() or 2))])

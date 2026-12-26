@@ -19,6 +19,8 @@ _XDIST = re.compile(r"^\[(gw\d+)\] \[ *\d+%\] (PASSED|FAILED|ERROR|SKIPPED|XFAIL
 _SEED = re.compile(r"Using --randomly-seed=(\d+)")
 _PLATFORM = re.compile(r"^platform (\S+) -- Python (\S+?),")
 _SESSION = re.compile(r"^=+ test session starts")
+_SECTION = re.compile(r"^=+ (.+?) =+$")
+_HEADER = re.compile(r"^_+ (?:ERROR at (?:setup|teardown) of )?(\S.*?) _+$")
 _ERROR_TYPE = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)(?:[:(]|$)")
 
 
@@ -32,15 +34,39 @@ def error_type(message):
     return match.group(1).rsplit(".", 1)[-1] if match else None
 
 
+TRACEBACK_LINES = 80
+CROWD = 10  # more failures than this in one job usually means the machine was broken
+
+
+def _traceback(nodeid, blocks):
+    """The block pytest printed for this test: headed by its name, without the file."""
+    file, _, name = nodeid.partition("::")
+    found = [lines for header, lines in blocks if header == name.replace("::", ".")]
+    # Tests in different files can share a name; the right one mentions its file.
+    base = file.rsplit("/", 1)[-1]
+    found.sort(key=lambda lines: not any(base in line for line in lines))
+    return "\n".join(found[0][-TRACEBACK_LINES:]).strip("\n") if found else None
+
+
 def parse_log(text):
     """Extract every failed test from one job log, with the conditions it ran under."""
     failures, order, seen_at = {}, [], {}
     platform = python = seed = None
+    blocks, block = [], None
     for raw in text.splitlines():
         stamp = _STAMP.match(raw)
         when = stamp.group(1) + "+00:00" if stamp else None
         line = _ANSI.sub("", raw[stamp.end():] if stamp else raw).rstrip()
+        if match := _HEADER.match(line):
+            block = []
+            blocks.append((match.group(1), block))
+            continue
+        if _SECTION.match(line):
+            block = None
+        elif block is not None:
+            block.append(line)
         if _SESSION.match(line):
+            blocks = []
             order, seen_at, platform, python, seed = [], {}, None, None, None
         elif match := _PLATFORM.match(line):
             platform, python = match.groups()
@@ -61,7 +87,10 @@ def parse_log(text):
                 "failed_at": seen_at.get(nodeid) or when, "platform": platform, "python": python,
                 "randomly_seed": seed,
                 "ran_before": mine[:mine.index(nodeid)] if nodeid in mine else [],
+                "traceback": _traceback(nodeid, blocks),
             }
+    for failure in failures.values():
+        failure["failed_together"] = len(failures)
     return list(failures.values())
 
 
@@ -113,8 +142,11 @@ def scan(repo, pages=3, max_jobs=40, fetch=_gh, log=lambda message: None):
                 for failure in failures:
                     failure.update(commit=run["head_sha"], url=job["html_url"], job=job["name"])
                     found.setdefault(failure["test"], []).append(failure)
-    tests = [{"test": t, "count": len({(f["commit"], f["job"]) for f in fs}), "failures": fs}
-             for t, fs in found.items()]
-    tests.sort(key=lambda t: -t["count"])
+    tests = []
+    for test, failures in found.items():
+        failures.sort(key=lambda f: f["failed_together"])
+        tests.append({"test": test, "count": len({(f["commit"], f["job"]) for f in failures}),
+                      "crowd": failures[0]["failed_together"] > CROWD, "failures": failures})
+    tests.sort(key=lambda t: (t["crowd"], -t["count"]))
     return {"schema": 1, "repo": repo, "reruns": len(rerun), "jobs_read": jobs_read,
             "unreadable": unreadable, "tests": tests}

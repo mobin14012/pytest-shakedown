@@ -40,6 +40,9 @@ class FakeRunner:
     def collect(self, targets):
         return self.suite
 
+    def calls(self, nodeid):
+        return [f"app.py:f{i}" for i in range(30)]
+
     def sweep_seeds(self, nodeid, start, stop, seconds):
         return {s: self.fails(Condition(rng_seed=s)) for s in range(start, stop)}
 
@@ -61,6 +64,21 @@ def test_stable_test_gets_no_cause():
 
 def test_always_failing_test_is_not_called_flaky():
     assert diagnose(lambda c: True).verdict == "always-fails"
+
+
+def test_pause_search_names_the_function():
+    d = diagnose(lambda c: "app.py:f17" in c.pause_at and c.pause > 0)
+    assert d.causes[0].axis == "pauses"
+    assert d.causes[0].failing.condition.pause_at == ("app.py:f17",)
+
+
+def test_race_that_is_hidden_when_both_sides_are_slowed():
+    d = diagnose(lambda c: "app.py:f17" in c.pause_at and "app.py:f18" not in c.pause_at and c.pause > 0)
+    assert d.causes[0].failing.condition.pause_at == ("app.py:f17",)
+
+
+def test_slowdown_from_watching_is_not_blamed_on_a_function():
+    assert not diagnose(lambda c: bool(c.pause_at), axes=["pauses"]).causes
 
 
 def test_two_polluters_are_both_named():
@@ -176,7 +194,7 @@ def test_parse_verbose_log():
         "test": "tests/test_a.py::test_two[a b]", "message": "assert 1 == 2",
         "error_type": "AssertionError", "failed_at": "2025-05-04T23:59:04+00:00",
         "platform": "linux", "python": "3.11.4", "randomly_seed": 1234,
-        "ran_before": ["tests/test_a.py::test_one"]}]
+        "ran_before": ["tests/test_a.py::test_one"], "traceback": None, "failed_together": 1}]
 
 
 def test_parse_xdist_log_keeps_only_the_same_worker():
@@ -185,6 +203,42 @@ def test_parse_xdist_log_keeps_only_the_same_worker():
         "[gw1] [ 75%] FAILED t.py::c", "FAILED t.py::c - pkg.errors.Boom: no"))
     assert found[0]["ran_before"] == ["t.py::b"]
     assert found[0]["error_type"] == "Boom"
+
+
+def test_parse_log_keeps_the_right_traceback():
+    found = {f["test"]: f["traceback"] for f in ci.parse_log(log_of(
+        "=========== FAILURES ===========",
+        "________ TestX.test_same[a b] ________", "", "    def test_same():", "tests/test_a.py:3: AssertionError",
+        "________ TestX.test_same[a b] ________", "tests/test_b.py:9: ValueError",
+        "_ ERROR at setup of test_z _", "boom",
+        "====== short test summary info ======",
+        "FAILED tests/test_b.py::TestX::test_same[a b] - ValueError",
+        "FAILED tests/test_a.py::TestX::test_same[a b] - assert 0",
+        "ERROR tests/test_a.py::test_z - RuntimeError: boom",
+        "FAILED tests/test_a.py::test_gone - RuntimeError"))}
+    assert found == {
+        "tests/test_b.py::TestX::test_same[a b]": "tests/test_b.py:9: ValueError",
+        "tests/test_a.py::TestX::test_same[a b]": "    def test_same():\ntests/test_a.py:3: AssertionError",
+        "tests/test_a.py::test_z": "boom", "tests/test_a.py::test_gone": None}
+
+
+def test_scan_ranks_mass_failures_last():
+    logs = {"1": [f"FAILED t.py::mass{i} - OSError" for i in range(12)] + ["FAILED t.py::both - OSError"],
+            "2": ["FAILED t.py::both - ValueError: real"], "3": ["FAILED t.py::alone - ValueError"]}
+
+    def fetch(path):
+        if "runs?" in path:
+            return json.dumps({"workflow_runs": [
+                {"id": i, "run_attempt": 2, "head_sha": f"c{i}"} for i in logs]})
+        if path.endswith("/logs"):
+            return log_of(*logs[path.split("/")[-2]])
+        run = path.split("/runs/")[1].split("/")[0]
+        return json.dumps({"jobs": [{"id": run, "name": "tests", "conclusion": "failure", "html_url": "u"}]})
+
+    tests = ci.scan("o/r", fetch=fetch)["tests"]
+    assert [t["test"] for t in tests[:2]] == ["t.py::both", "t.py::alone"]
+    assert tests[0]["failures"][0]["message"] == "ValueError: real"  # the clearer of its two failures
+    assert [t["crowd"] for t in tests] == [False, False] + [True] * 12
 
 
 @pytest.mark.parametrize("message, expected", [
@@ -245,12 +299,13 @@ def test_html_escapes_test_output():
 
 
 def test_repro_command_parses_back_to_the_same_condition():
-    cond = Condition(3, 4, "2025-01-01", "UTC0", "2", 0.5, 4, True, 8, ("t.py::a", "t.py::b"))
+    cond = Condition(3, 4, "2025-01-01", "UTC0", "2", 0.5, ("a.py:F.g", "b.py:h"), 0.4, 4, True, 8,
+                     ("t.py::a", "t.py::b"))
     args = cli.build_parser().parse_args(["run", "t.py::x", *cond.flags()])
     assert (args.hash_seed, args.rng_seed, args.clock, args.tz) == (3, 4, "2025-01-01", "UTC0")
     assert (args.network, args.thread_delay, args.copies, args.in_turn, args.load) == (
         "2", 0.5, 4, True, 8)
-    assert tuple(args.after) == cond.after
+    assert (tuple(args.after), tuple(args.pause_at), args.pause) == (cond.after, cond.pause_at, 0.4)
 
 
 def test_explain_talks_to_ollama():

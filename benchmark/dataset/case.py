@@ -99,7 +99,8 @@ try:
     runner = Runner(project, python, timeout=60)
     if test not in runner.collect([test.split("::")[0]]):
         finish(status="setup-failed", detail=(collected.stdout + collected.stderr)[-400:])
-    axes = [a for a in AXES if a != "load"]  # would disturb the other containers
+    # The load axis would disturb the other containers.
+    axes = case.get("axes") or [a for a in AXES if a != "load"]
     diagnosis = Doctor(runner, test, axes=axes, budget=case["budget"]).diagnose()
 except ShakedownError as exc:
     finish(status="setup-failed", detail=str(exc)[-400:])

@@ -15,7 +15,7 @@ import weakref
 import pytest
 
 CFG = json.loads(os.environ.get("SHAKEDOWN_PROBE", "{}"))
-RESULT = {"collected": [], "ran": [], "outcomes": {}, "collect_errors": [], "sweep": {}}
+RESULT = {"collected": [], "ran": [], "outcomes": {}, "collect_errors": [], "sweep": {}, "calls": []}
 _traveller = None
 _entropy_seed = 0
 _entropy = random.Random(0)  # stands in for the OS's randomness when a seed is set
@@ -137,7 +137,106 @@ def _patch_threads(delay):
     threading.Thread.start = start
 
 
+PAUSES_PER_FUNCTION = 3  # enough to meet a race, without slowing a hot loop to a crawl
+_LIBRARY = tuple({os.path.normcase(os.path.realpath(p)) + os.sep for p in (
+    os.path.dirname(os.__file__), os.path.dirname(os.path.abspath(__file__)))})
+_THIRD_PARTY = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
+
+
+class _Pauser:
+    """Pause on entry to chosen functions: a legal, unlucky schedule at an exact place.
+
+    Without `pause_at` it only records which functions the test calls, in the
+    project and in the package under test.
+    """
+
+    def __init__(self, project, packages, points, seconds):
+        self.root = os.path.realpath(project) + os.sep
+        self.packages = [os.sep + p + os.sep for p in packages]
+        self.points, self.seconds = frozenset(points or ()), seconds
+        self.recording = not points
+        self.names = {}  # code object -> name, or None when it is not ours
+        self.hits = {}
+        self.calls = {}
+        self.sleep = time.sleep
+        self.pid = os.getpid()
+
+    def name(self, code):
+        if code.co_filename.startswith("<"):  # built in, or made by exec
+            return None
+        path = os.path.realpath(code.co_filename)
+        for package in self.packages:  # an installed copy of the project
+            for library in _THIRD_PARTY:
+                if library + package[1:] in path:
+                    path = self.root + path.split(library, 1)[1]
+        same = os.path.normcase(path)
+        if (not same.startswith(os.path.normcase(self.root)) or any(part in path for part in _THIRD_PARTY)
+                or same.startswith(_LIBRARY) or code.co_name in ("<module>", "<lambda>", "<genexpr>")
+                or code.co_name.endswith("comp>")):
+            return None
+        qualname = getattr(code, "co_qualname", code.co_name)  # Python 3.11+
+        return path[len(self.root):].replace(os.sep, "/") + ":" + qualname
+
+    def point(self, code):
+        """Like name(), but only for the points, and without touching the disk:
+        that takes long enough to set off some races by itself."""
+        qualname = getattr(code, "co_qualname", code.co_name)
+        for point in self.points:
+            path, _, function = point.rpartition(":")
+            if function == qualname and ("/" + code.co_filename.replace(os.sep, "/")).endswith("/" + path):
+                return point
+        return None
+
+    def __call__(self, frame, event, arg):
+        # A forked child inherits this hook. Slowing it as well would hide a race
+        # between the two processes.
+        if event != "call" or os.getpid() != self.pid:
+            return
+        code = frame.f_code
+        try:
+            name = self.names[code]
+        except KeyError:
+            name = self.names[code] = self.name(code) if self.recording else self.point(code)
+        if name is None:
+            return
+        if self.recording:
+            if name not in self.calls:
+                self.calls[name] = True
+        else:
+            hits = self.hits[name] = self.hits.get(name, 0) + 1
+            if hits <= PAUSES_PER_FUNCTION and self.seconds:
+                self.sleep(self.seconds)
+
+    def start(self):
+        # Also reach threads that a fixture has already started (Python 3.12+).
+        getattr(threading, "setprofile_all_threads", threading.setprofile)(self)
+        sys.setprofile(self)
+
+    def stop(self):
+        sys.setprofile(None)
+        getattr(threading, "setprofile_all_threads", threading.setprofile)(None)
+        RESULT["calls"] = list(self.calls)
+
+
+_pauser = None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    if _pauser is None or item.nodeid != CFG.get("victim"):
+        yield
+        return
+    _pauser.start()
+    try:
+        yield
+    finally:
+        _pauser.stop()
+
+
 def pytest_configure(config):
+    global _pauser
+    if CFG.get("record_calls") or CFG.get("pause_at"):
+        _pauser = _Pauser(CFG["project"], CFG["packages"], CFG.get("pause_at"), CFG.get("pause") or 0)
     if CFG.get("rng_seed") is not None or CFG.get("sweep"):
         _patch_entropy()
     _seed(CFG.get("rng_seed"))

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pytest-shakedown"
-version = "0.1.0"
+version = "0.2.0"
 description = "Replays flaky pytest failures from GitHub Actions on your machine, and proves what triggers them."
 readme = "README.md"
 requires-python = ">=3.10"

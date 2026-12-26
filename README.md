@@ -59,6 +59,7 @@ shakedown demo          # about a minute; also: demo hash | rng | clock | thread
 | `network` | non-local connections blocked, or delayed |
 | `threads` | new threads start late |
 | `copies` | several copies run at once |
+| `pauses` | a 0.2 s pause at the start of one of the project's own functions, to find where a race is |
 | `load` | every CPU core kept busy |
 
 ## Explanations in plain English (optional)
@@ -102,21 +103,21 @@ gone. That leaves 80:
 These numbers are for commit `9d2d43a`, which was fixed before the first of the 140 results came in; bugs were
 only fixed using 60 other tests from the dataset. The results then exposed one more flaw, an unfair comparison
 in the `copies` check behind at least one of the wrong answers. It has been corrected since, and the numbers above
-have not been updated for it. The time limit was 5 minutes per test, and the `load` axis was off.
+have not been updated for it. The `pauses` axis is also newer than these numbers. The time limit was 5 minutes per test, and the `load` axis was off.
 [Every result](benchmark/dataset/results.csv) ·
 [how it was run](benchmark/dataset/run.py)
 
-A second, smaller benchmark (`benchmark/run.py`) has 18 made-up tests, and serves as a regression check.
+A second, smaller benchmark (`benchmark/run.py`) has 20 made-up tests, and serves as a regression check.
 
-In the [field study](field-study/README.md), scanning the CI history of 80 well-known projects found 155 flaky
-tests in 24 of them. So far that has led to
+In the [field study](field-study/README.md), scanning the CI history of 171 well-known projects found 242 flaky
+tests in 46 of them. So far that has led to
 [a fix merged into Hypothesis](https://github.com/HypothesisWorks/hypothesis/pull/5071) and
 [a bug report for dramatiq](https://github.com/Bogdanp/dramatiq/issues/932), which is awaiting a reply.
 
 ## Limits
 
-- Not controlled: asyncio scheduling, races only a few instructions wide, and differences in OS or
-  dependency versions between CI and your machine.
+- Not controlled: asyncio scheduling, and differences in OS or dependency versions between CI and your
+  machine. `pauses` finds races only between two calls to the project's own Python functions.
 - A pytest-randomly seed from CI is reused as a plain seed; its exact shuffle is not recreated.
 - The CI comparison looks at the error type only, so two different `AssertionError`s count as a match.
 - GitHub deletes logs after a while (90 days by default).

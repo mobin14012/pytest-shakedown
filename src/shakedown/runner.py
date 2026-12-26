@@ -31,6 +31,8 @@ class Condition:
     tz: str | None = None
     network: str | None = None  # "block", or seconds of added latency
     thread_delay: float | None = None
+    pause_at: tuple[str, ...] = ()  # functions, as "path.py:qualified.name"
+    pause: float = 0.2  # seconds, on entry to each of them
     copies: int = 1
     in_turn: bool = False  # run the copies one after another instead of at once
     load: int = 0
@@ -46,6 +48,10 @@ class Condition:
             out += ["--copies", str(self.copies)] + ["--in-turn"] * self.in_turn
         if self.load:
             out += ["--load", str(self.load)]
+        for point in self.pause_at:
+            out += ["--pause-at", point]
+        if self.pause_at:
+            out += ["--pause", str(self.pause)]
         for node in self.after:
             out += ["--after", node]
         return out
@@ -65,6 +71,9 @@ class Condition:
                          else f"network +{self.network}s latency")
         if self.thread_delay:
             parts.append(f"threads start {self.thread_delay}s late")
+        if self.pause_at:
+            where = self.pause_at[0] if len(self.pause_at) == 1 else f"{len(self.pause_at)} functions"
+            parts.append(f"{self.pause}s pause on entering {where}")
         if self.copies > 1:
             parts.append(f"{self.copies} copies " + ("in turn" if self.in_turn else "at once"))
         if self.load:
@@ -118,7 +127,8 @@ class Runner:
         if not self.has["pytest"]:
             raise ShakedownError(f"pytest is not installed for {self.python}")
 
-    def _spawn(self, targets, select, cond, out, collect_only=False, sweep=None, sweep_seconds=0):
+    def _spawn(self, targets, select, cond, out, collect_only=False, sweep=None, sweep_seconds=0,
+               record_calls=False):
         env = dict(os.environ)
         for name in ("PYTHONHASHSEED", "PYTEST_ADDOPTS"):
             env.pop(name, None)
@@ -134,6 +144,8 @@ class Runner:
             "network": cond.network, "thread_delay": cond.thread_delay,
             "victim": select[-1] if select else None,
             "sweep": sweep, "sweep_seconds": sweep_seconds,
+            "record_calls": record_calls, "pause_at": cond.pause_at, "pause": cond.pause,
+            "project": str(self.project), "packages": self.packages(),
         })
         # The explicit rootdir keeps test ids the same whichever files are named.
         cmd = [self.python, "-m", "pytest", "-q", "--rootdir", str(self.project), "-p", "shakedown_probe",
@@ -150,6 +162,12 @@ class Runner:
         return subprocess.Popen(cmd + targets, cwd=self.project, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
+
+    def packages(self):
+        """Top-level packages of the project, to recognise an installed copy of it."""
+        roots = [self.project, self.project / "src", self.project / "lib"]
+        return sorted({p.parent.name for root in roots if root.is_dir() for p in root.glob("*/__init__.py")}
+                      - {"tests", "test"})
 
     def _finish(self, proc, out, extra_time=0):
         """Return (probe result or None on timeout, console text)."""
@@ -206,6 +224,15 @@ class Runner:
                                sweep=[start, stop], sweep_seconds=seconds)
             result, _ = self._finish(proc, out, extra_time=seconds)
         return {int(seed): failed for seed, failed in (result or {}).get("sweep", {}).items()}
+
+    def calls(self, nodeid):
+        """The project's own functions that the test calls, in order of first call."""
+        self.runs += 1
+        with tempfile.TemporaryDirectory(prefix="shakedown-") as tmp:
+            out = Path(tmp) / "calls.json"
+            proc = self._spawn([nodeid.split("::")[0]], [nodeid], Condition(), out, record_calls=True)
+            result, _ = self._finish(proc, out)
+        return (result or {}).get("calls", [])
 
     def _outcome(self, nodeid, result, text, started):
         if result is None:

@@ -86,6 +86,62 @@ def test_swept_seed_fails_again_in_a_fresh_process(runner, test):
     assert not runner.run(nodeid, Condition(rng_seed=passing)).failed
 
 
+RACY = """
+import threading
+
+class Box:
+    '''Forgets a signal that comes before anyone waits.'''
+    def __init__(self): self.cond = threading.Condition()
+    def wait(self):
+        with self.cond: return self.cond.wait(0.6)
+    def signal(self):
+        with self.cond: self.cond.notify_all()
+
+def handshake(box, results):
+    prepare()
+    results.append(box.wait())
+
+def prepare(): pass
+"""
+RACY_TEST = """
+import threading, time
+from app.box import Box, handshake
+
+def test_race():
+    box, results = Box(), []
+    thread = threading.Thread(target=handshake, args=(box, results))
+    thread.start(); time.sleep(0.1); box.signal(); thread.join()
+    assert results == [True]
+"""
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_pause_finds_the_place_of_a_race(tmp_path, monkeypatch, installed):
+    import os
+    from shakedown.engine import Doctor
+
+    source = tmp_path / "project" / "app"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("")
+    (source / "box.py").write_text(RACY)
+    tests = tmp_path / "project" / "tests"
+    tests.mkdir()
+    (tests / "test_race.py").write_text(RACY_TEST)
+    path = tmp_path / "project"
+    if installed:  # the tests use a copy in site-packages, as in many CI jobs
+        path = tmp_path / "env" / "site-packages"
+        path.mkdir(parents=True)
+        source.rename(path / "app")
+        original = tmp_path / "project" / "src" / "app"
+        original.mkdir(parents=True)
+        (original / "__init__.py").write_text("")
+    monkeypatch.setenv("PYTHONPATH", str(path))
+    d = Doctor(Runner(tmp_path / "project"), "tests/test_race.py::test_race", axes=["pauses"], confirm=5).diagnose()
+    (point,) = d.causes[0].failing.condition.pause_at
+    assert point.startswith("app/box.py:")
+    assert point.split(":")[1].split(".")[-1] in ("handshake", "prepare", "wait")
+
+
 def test_slow_neighbour_is_not_a_failure(runner):
     runner.timeout = 5
     try:

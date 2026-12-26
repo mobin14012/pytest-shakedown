@@ -78,6 +78,28 @@ def test_it():
     path.unlink()
 """),
     # Healthy tests that touch the same APIs: naming any cause here is a false alarm.
+    "signal lost if it comes too early": ("pauses", """
+cond = threading.Condition()
+started = threading.Event()
+def wait_for_signal():
+    with cond: return cond.wait(0.8)
+def test_it():
+    got = []
+    t = threading.Thread(target=lambda: (started.set(), got.append(wait_for_signal())))
+    t.start(); started.wait(); time.sleep(0.1)
+    with cond: cond.notify_all()
+    t.join()
+    assert got == [True]
+"""),
+    "healthy: signal is remembered": (None, """
+ready = threading.Event()
+def wait_for_signal(): return ready.wait(5)
+def test_it():
+    got = []
+    t = threading.Thread(target=lambda: got.append(wait_for_signal()))
+    t.start(); ready.set(); t.join()
+    assert got == [True]
+"""),
     "healthy: seeded random": (None, "def test_it(): assert random.Random(4).random() < 0.5"),
     "healthy: sorted set": (None, "def test_it(): assert sorted({'b', 'a'}) == ['a', 'b']"),
     "healthy: joined thread": (None, """

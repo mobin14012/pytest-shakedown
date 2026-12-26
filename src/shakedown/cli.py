@@ -82,6 +82,9 @@ def build_parser():
     p.add_argument("--tz")
     p.add_argument("--network", help="'block', or seconds of latency")
     p.add_argument("--thread-delay", type=float)
+    p.add_argument("--pause-at", action="append", default=[], metavar="FILE:FUNCTION",
+                   help="pause whenever this function of the project is entered (first 3 times)")
+    p.add_argument("--pause", type=float, default=0.2, help="how long, in seconds (default 0.2)")
     p.add_argument("--copies", type=_positive, default=1)
     p.add_argument("--in-turn", action="store_true", help="run the copies one after another")
     p.add_argument("--load", type=int, default=0)
@@ -107,8 +110,11 @@ def _scan(args):
         print(f"No flaky pytest tests found in {result['jobs_read']} failed jobs that later passed.")
         return 1
     print(f"\n{len(result['tests'])} flaky test(s): failed, then passed on the same commit\n")
-    for t in result["tests"][:25]:
+    crowd = sum(t["crowd"] for t in result["tests"])
+    for t in [t for t in result["tests"] if not t["crowd"]][:25]:
         print(f"{t['count']:>4}x  {t['test']}\n       {(t['failures'][0]['message'] or '')[:100]}")
+    if crowd:
+        print(f"\n{crowd} more only failed together with over {ci.CROWD} others. That is usually a broken machine.")
     print(f"\nSaved to {args.output}. In a checkout of the project, run:"
           f"\n  shakedown diagnose --cases {args.output}")
     return 0
@@ -162,7 +168,8 @@ def _run(args):
             raise ShakedownError("--network takes 'block' or a number of seconds") from None
     condition = Condition(
         hash_seed=args.hash_seed, rng_seed=args.rng_seed, clock=args.clock, tz=args.tz,
-        network=args.network, thread_delay=args.thread_delay, copies=args.copies,
+        network=args.network, thread_delay=args.thread_delay,
+        pause_at=tuple(args.pause_at), pause=args.pause, copies=args.copies,
         in_turn=args.in_turn, load=args.load,
         after=tuple(args.after))
     runner = Runner(args.project, args.python, args.timeout)

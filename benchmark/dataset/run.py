@@ -28,8 +28,8 @@ IMAGE = "shakedown-dataset"
 # The study's category -> the axes that would be a correct answer.
 CORRECT = {
     "order": {"order"}, "network": {"network"}, "random": {"rng"}, "time": {"clock", "tz"},
-    "unordered collection": {"hash"}, "concurrency": {"threads", "copies"},
-    "async wait": {"threads", "copies"}, "IO": {"copies"},
+    "unordered collection": {"hash"}, "concurrency": {"threads", "copies", "pauses"},
+    "async wait": {"threads", "copies", "pauses"}, "IO": {"copies"},
     "resource leak": set(), "Test Case Timeout": set(),
 }
 
@@ -122,6 +122,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--budget", type=float, default=300)
     parser.add_argument("--order-sample", type=int, default=100)
+    parser.add_argument("--axes", type=lambda value: value.split(","),
+                        help="only these axes, e.g. to look for false alarms of a new one")
     parser.add_argument("--work", type=Path, default=Path.home() / ".cache" / "shakedown-dataset")
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--minutes", type=float, help="start no new case after this; run again to resume")
@@ -133,7 +135,7 @@ def main():
     # Create the shared download cache up front: parallel first use of a volume can clash.
     subprocess.run(["docker", "run", "--rm", "--entrypoint", "true", "-v", "shakedown-uv-cache:/cache",
                     IMAGE], check=True)
-    cases = [c for c in load(args.work, args.order_sample) if c["split"] == args.split]
+    cases = [{**c, "axes": args.axes} for c in load(args.work, args.order_sample) if c["split"] == args.split]
     folder = args.work / "results" / args.split
     folder.mkdir(parents=True, exist_ok=True)
     stop = time.monotonic() + args.minutes * 60 if args.minutes else float("inf")
