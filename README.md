@@ -25,6 +25,8 @@ The fix was [reviewed and merged by a Hypothesis maintainer](https://github.com/
 
 ![The HTML report for that test](docs/report.png)
 
+New to flaky tests? Read the [6-page guide in simple English](docs/Shakedown-Explained.pdf).
+
 ## Install
 
 ```console
