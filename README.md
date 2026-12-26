@@ -111,8 +111,10 @@ A second, smaller benchmark (`benchmark/run.py`) has 20 made-up tests, and serve
 
 In the [field study](field-study/README.md), scanning the CI history of 171 well-known projects found 242 flaky
 tests in 46 of them. So far that has led to
-[a fix merged into Hypothesis](https://github.com/HypothesisWorks/hypothesis/pull/5071) and
-[a bug report for dramatiq](https://github.com/Bogdanp/dramatiq/issues/932), which is awaiting a reply.
+[a fix merged into Hypothesis](https://github.com/HypothesisWorks/hypothesis/pull/5071). Awaiting a reply:
+[a fix for Luigi](https://github.com/spotify/luigi/pull/3536), and reports for
+[dramatiq](https://github.com/Bogdanp/dramatiq/issues/932) and
+[openai-python](https://github.com/openai/openai-python/issues/4562).
 
 ## Limits
 

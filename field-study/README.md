@@ -84,4 +84,6 @@ As of 26 December 2026:
 
 - Hypothesis: [pull request 5071](https://github.com/HypothesisWorks/hypothesis/pull/5071), merged on 24 December 2026
 - dramatiq: [issue 932](https://github.com/Bogdanp/dramatiq/issues/932), awaiting a reply
-- Luigi, JupyterHub, openai-python: not reported yet
+- Luigi: [pull request 3536](https://github.com/spotify/luigi/pull/3536), awaiting a reply
+- openai-python: [issue 4562](https://github.com/openai/openai-python/issues/4562), awaiting a reply
+- JupyterHub: known as [issue 4830](https://github.com/jupyterhub/jupyterhub/issues/4830); the cause has not been reported there yet
