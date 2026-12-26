@@ -4,7 +4,7 @@ import pytest
 from shakedown.runner import Condition, Runner, ShakedownError, NotReached
 
 SUITE = '''
-import datetime, os, random, secrets, socket, threading, time, unittest, uuid
+import asyncio, datetime, os, random, secrets, socket, subprocess, sys, threading, time, unittest, uuid
 import pytest
 
 STATE = []
@@ -23,6 +23,39 @@ def test_thread():
     done = threading.Event()
     threading.Thread(target=done.set).start()
     assert done.wait(0.1)
+async def echo(reader, writer):
+    while data := await reader.read(9):
+        writer.write(data)
+    writer.close()
+async def answer(patient):
+    server = await asyncio.start_server(echo, "127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+    got = []
+    async def listen():
+        got.append(await reader.read(9))
+    listening = asyncio.create_task(listen())
+    writer.write(b"hi")
+    if patient: await asyncio.wait_for(listening, 20)
+    else: await asyncio.sleep(0.15)
+    writer.close(); server.close()
+    return got
+def test_reply_by_then(): assert asyncio.run(answer(patient=False)) == [b"hi"]
+def test_reply_awaited(): assert asyncio.run(answer(patient=True)) == [b"hi"]
+def test_many_replies():
+    async def talk():
+        server = await asyncio.start_server(echo, "127.0.0.1", 0)
+        reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+        for i in range(200):
+            writer.write(b"%03d" % i)
+            assert await reader.readexactly(3) == b"%03d" % i
+        writer.close(); server.close()
+        for _ in range(3):
+            assert await asyncio.to_thread(len, "abc") == 3
+        await asyncio.wait_for(asyncio.sleep(0.01), 5)
+    asyncio.run(talk())
+def test_child_process():
+    out = subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True, input=b"", timeout=30)
+    assert out.stdout.strip() == b"1"
 def test_uuid(): assert uuid.uuid4().bytes[0] > 8
 def test_secret(): assert secrets.randbelow(100) > 3
 def test_own_generator(): assert random.Random().random() > 0.03
@@ -67,6 +100,11 @@ def runner(tmp_path_factory):
     ("offline", Condition(network="block"), True),
     ("loopback", Condition(network="block"), False),
     ("thread", Condition(thread_delay=0.4), True),
+    ("reply_by_then", Condition(), False),
+    ("reply_by_then", Condition(io_delay=0.3), True),
+    ("reply_awaited", Condition(io_delay=0.3), False),
+    ("many_replies", Condition(io_delay=0.1), False),
+    ("child_process", Condition(io_delay=0.3), False),
     ("thread", Condition(), False),
     ("clean", Condition(copies=3), False),
     ("port", Condition(copies=3), True),
@@ -186,7 +224,7 @@ def test_ci_failure_is_replayed_end_to_end(tmp_path, capsys):
     """Log -> case -> diagnosis. The bug shows only on 1 March, which no built-in clock tries."""
     import json
 
-    from shakedown import ci, cli
+    from shakedown import cli, logs
 
     (tmp_path / "test_bill.py").write_text(
         "import datetime\n"
@@ -198,7 +236,7 @@ def test_ci_failure_is_replayed_end_to_end(tmp_path, capsys):
         "2025-03-01T04:00:00.0Z test_bill.py::test_first PASSED [ 50%]",
         "2025-03-01T04:00:01.0Z test_bill.py::test_due FAILED [100%]",
         "2025-03-01T04:00:02.0Z FAILED test_bill.py::test_due - ValueError: no invoice day"])
-    failures = ci.parse_log(log)
+    failures = logs.parse_log(log)
     cases = tmp_path / "cases.json"
     cases.write_text(json.dumps({"tests": [{"test": failures[0]["test"], "failures": failures}]}))
     out = tmp_path / "out.json"

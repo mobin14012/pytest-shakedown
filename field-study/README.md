@@ -13,6 +13,31 @@ failures last.
 
 I looked closely at six of them.
 
+## Second scan, with version 0.3
+
+Many large projects never press "re-run", so the first scan found nothing in 47 of the most famous ones. Version 0.3
+reads the history of each workflow separately, and also looks for tests that fail on unrelated branches while the same
+job passes in between. On 26 and 27 December it scanned 36 large projects and read 1,487 job logs from the last
+90 days:
+
+- 142 flaky tests in 27 projects, listed in [second-scan.csv](second-scan.csv)
+- 93 of them are proven (they passed on a re-run or on pytest's own retry), and 49 are probably flaky
+- 643 more failed only together with over 10 others, and are not counted
+
+The scanner's findings can be compared with what the projects did in the same weeks. These five were fixed there
+independently of this scan:
+
+| Test | Seen by the scanner | Fixed in the project |
+|---|---|---|
+| scikit-learn `test_balance_property` | 3 branches, 1 to 3 December | [35599](https://github.com/scikit-learn/scikit-learn/pull/35599), 3 December |
+| Streamlit `test_disconnect_file_watchers` | 2 re-runs, 23 December | [18595](https://github.com/streamlit/streamlit/pull/18595), 24 December |
+| CrewAI `test_infrastructure_flows_do_not_pollute_outcome_signals` | 2 re-runs, 20 and 21 December | [11213](https://github.com/crewAIInc/crewAI/pull/11213), 21 December |
+| MLflow `test_async_bulk_export` | 2 re-runs, 8 and 16 December | [29456](https://github.com/mlflow/mlflow/pull/29456), 24 December |
+| Reflex `test_parse_requirement` | 10 re-runs on 9 branches, 19 to 21 December | [8426](https://github.com/reflex-dev/reflex/pull/8426), 23 December |
+
+This does not say how many of the "probably flaky" ones are wrong. One example is probably `test_hits` in networkx: it
+started to fail with new versions of its dependencies, and some runs that passed in between were trying out the fix.
+
 ## Hypothesis: a flaky test, cause found and fixed
 
 `test_one_of_bundle_and_other_strategy_draws_from_either` failed CI six times between 27 November and
@@ -73,6 +98,39 @@ authentication 0.3 s to start, but the library first imports `requests` and `goo
 it failed 6 of 6 runs, and 1 of 6 when those packages were already imported (at commit feea9da0). This was measured
 with separate scripts, not with Shakedown.
 
+## Celery: a flaky test, cause found
+
+`test_AsyncResult::test_get_timeout` failed 4 CI jobs on PyPy between 1 and 23 December, one of them on the main branch.
+It gives a lookup 1 ms, and then checks the argument of a mocked `sleep`. If the lookup alone takes longer than 1 ms,
+`sleep` is never called.
+
+- Repeated in one process, it failed 25 of 2000 times on PyPy 3.11 and 1 of 3000 times on CPython 3.12. With a limit of
+  1 s, which costs no time because `sleep` is mocked, it failed 0 of 2000 and 0 of 3000 times (at commit a81ddb8).
+- From the CI case, `shakedown diagnose` with `pauses` named the function: a pause on entering
+  `BaseKeyValueStoreBackend._get_key_for` fails 10 of 10 runs, against 0 of 10, with CI's error type.
+
+## Sphinx: a flaky test, cause found
+
+`test_linkcheck_case_sensitivity` failed 8 CI jobs on 7 branches between 4 and 20 December, always on free-threaded
+Python. Its local web server has to answer within 0.25 s. That limit had been added because the test was slow on Windows
+for an unknown reason.
+
+- `shakedown diagnose` with `threads`: 10 of 10 runs fail when threads start 0.3 s late, 0 of 10 without, with CI's error
+  type (at commit 456bf30).
+- The unknown reason: the server listens on IPv4 only, but `localhost` is tried as `::1` first, and on Windows that takes
+  2 s to fail.
+- [sphinx.patch](sphinx.patch) makes the test use IPv4 and removes the limit. The test then passed 10 of 10 runs with late
+  threads, and the whole file takes 11 s instead of 45 s on Windows.
+
+## Prefect: a flaky test, cause found
+
+`test_disconnect_redelivers_after_lease_expiry` failed on three branches on 22 and 23 December with `assert 3 == 2`. A
+message is lent to a worker for 0.05 s. When the first worker is still connected after that, it correctly gets the message a
+second time, and the test counts one delivery too many. All three CI logs show this order.
+
+A pause of 0.1 s before the disconnect makes it fail 10 of 10 times with the same error (at commit 07bc6a2). This was
+measured with a separate script.
+
 ## rq: not reproduced
 
 `test_stopped_job_records_ended_at` relies on fixed sleeps, but it passed every run here, even under heavy
@@ -80,10 +138,11 @@ CPU load.
 
 ## Status
 
-As of 26 December 2026:
+As of 27 December 2026:
 
 - Hypothesis: [pull request 5071](https://github.com/HypothesisWorks/hypothesis/pull/5071), merged on 24 December 2026
 - dramatiq: [issue 932](https://github.com/Bogdanp/dramatiq/issues/932), awaiting a reply
 - Luigi: [pull request 3536](https://github.com/spotify/luigi/pull/3536), awaiting a reply
 - openai-python: [issue 4562](https://github.com/openai/openai-python/issues/4562), awaiting a reply
+- Celery, Sphinx, Prefect: not reported yet
 - JupyterHub: known as [issue 4830](https://github.com/jupyterhub/jupyterhub/issues/4830); the cause has not been reported there yet

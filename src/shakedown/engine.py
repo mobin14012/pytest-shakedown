@@ -23,6 +23,7 @@ AXES = {
     "tz": "Timezone",
     "network": "Live network dependence",
     "threads": "Thread timing (race)",
+    "io": "Async timing (a reply comes late)",
     "copies": "Shared resource (parallel runs collide)",
     "pauses": "Timing (race or tight time limit)",
     "load": "Slow machine (CPU load)",
@@ -36,6 +37,7 @@ ADVICE = {
     "tz": "Local and UTC times are mixed. Use timezone-aware datetimes throughout.",
     "network": "The test reaches a real server. Replace it with a stub or a local server.",
     "threads": "The test assumes a thread finishes in time. Wait on join() or an Event, not sleep().",
+    "io": "The test gives a connection, reply or child process a fixed time to arrive. Wait for the event itself.",
     "copies": "Copies share a file, port or directory. Use tmp_path, or bind to port 0.",
     "pauses": "A short pause at the start of this function is enough to break the test. Look at what another "
               "thread, process or timer can do just before it runs.",
@@ -341,6 +343,9 @@ class Doctor:
 
     def _try_threads(self):
         return self.by_rate("threads", [Condition(thread_delay=0.3)])
+
+    def _try_io(self):
+        return self.by_rate("io", [Condition(io_delay=0.3)])
 
     def _try_copies(self):
         # Four runs are likelier to contain a failure than one, for any flaky test.

@@ -1,12 +1,14 @@
 import json
 import os
+import subprocess
 import sys
 import threading
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from shakedown import ci, cli, explain, report
+from shakedown import ci, cli, explain, logs, report
 from shakedown.engine import Doctor, ddmin
 from shakedown.runner import Condition, Outcome, ShakedownError, NotReached
 from shakedown.stats import fisher_greater, wilson
@@ -181,7 +183,7 @@ def log_of(*lines):
 
 
 def test_parse_verbose_log():
-    found = ci.parse_log("\ufeff" + log_of(
+    found = logs.parse_log("\ufeff" + log_of(
         "============ test session starts ============",
         "platform linux -- Python 3.11.4, pytest-8.0.0, pluggy-1.4.0",
         "Using --randomly-seed=1234",
@@ -194,19 +196,20 @@ def test_parse_verbose_log():
         "test": "tests/test_a.py::test_two[a b]", "message": "assert 1 == 2",
         "error_type": "AssertionError", "failed_at": "2025-05-04T23:59:04+00:00",
         "platform": "linux", "python": "3.11.4", "randomly_seed": 1234,
-        "ran_before": ["tests/test_a.py::test_one"], "traceback": None, "failed_together": 1}]
+        "ran_before": ["tests/test_a.py::test_one"], "traceback": None, "retried": False,
+        "failed_together": 1}]
 
 
 def test_parse_xdist_log_keeps_only_the_same_worker():
-    found = ci.parse_log(log_of(
+    found = logs.parse_log(log_of(
         "[gw0] [ 25%] PASSED t.py::a", "[gw1] [ 50%] PASSED t.py::b",
-        "[gw1] [ 75%] FAILED t.py::c", "FAILED t.py::c - pkg.errors.Boom: no"))
+        "[gw1] [ 75%] FAILED t.py::c    [ 75%]", "FAILED t.py::c - pkg.errors.Boom: no"))
     assert found[0]["ran_before"] == ["t.py::b"]
     assert found[0]["error_type"] == "Boom"
 
 
 def test_parse_log_keeps_the_right_traceback():
-    found = {f["test"]: f["traceback"] for f in ci.parse_log(log_of(
+    found = {f["test"]: f["traceback"] for f in logs.parse_log(log_of(
         "=========== FAILURES ===========",
         "________ TestX.test_same[a b] ________", "", "    def test_same():", "tests/test_a.py:3: AssertionError",
         "________ TestX.test_same[a b] ________", "tests/test_b.py:9: ValueError",
@@ -222,20 +225,109 @@ def test_parse_log_keeps_the_right_traceback():
         "tests/test_a.py::test_z": "boom", "tests/test_a.py::test_gone": None}
 
 
-def test_scan_ranks_mass_failures_last():
-    logs = {"1": [f"FAILED t.py::mass{i} - OSError" for i in range(12)] + ["FAILED t.py::both - OSError"],
-            "2": ["FAILED t.py::both - ValueError: real"], "3": ["FAILED t.py::alone - ValueError"]}
+def test_parse_log_without_a_summary():
+    found = logs.parse_log(log_of(
+        "=========== FAILURES ===========",
+        "________ TestX.test_a[1.5] ________", "    def test_a():", ">       helper()",
+        "tests/test_a.py:3: ", "_ _ _ _ _ _", "E       assert 1 == 2", "E        +  where 1 = f()",
+        "src/pkg/util.py:9: AssertionError",
+        "----- Captured stderr call -----", "E   not this",
+        "________ Some other heading ________", "tests/test_a.py:3: ValueError",
+        "=========== 1 failed in 0.1s ==========="))
+    assert [(f["test"], f["message"], f["error_type"]) for f in found] == [
+        ("tests/test_a.py::TestX::test_a[1.5]", "assert 1 == 2", "AssertionError")]
+    assert found[0]["failed_at"] == "2025-05-04T23:59:01+00:00"
 
-    def fetch(path):
-        if "runs?" in path:
-            return json.dumps({"workflow_runs": [
-                {"id": i, "run_attempt": 2, "head_sha": f"c{i}"} for i in logs]})
+
+def test_parse_log_with_short_tracebacks_and_no_summary():
+    found = logs.parse_log(log_of(
+        "=========== FAILURES ===========",
+        "________ TestX.test_a ________",
+        "/w/.venv/lib/python3.12/site-packages/anyio/run.py:4: in run", "    return go()",
+        "..\\tests\\helpers.py:8: in wrapper", "..\\tests\\test_a.py:97: in test_a", "    corpus.load()",
+        "/w/.venv/lib/python3.12/site-packages/nltk/util.py:3: in load", "E   LookupError: no corpus",
+        "________ test_only_library ________", "/usr/lib/python3/dist-packages/x.py:4: in y", "E   ValueError",
+        "1 failed, 3 passed in 0.1s", "##[error]Process completed with exit code 1.", "later"))
+    assert [(f["test"], f["traceback"].splitlines()[-1]) for f in found] == [
+        ("../tests/test_a.py::TestX::test_a", "E   LookupError: no corpus")]
+
+
+@pytest.mark.parametrize("line", ["2 failed, 3 passed in 1.02s", "##[error]Process completed", "FAILED t.py::a - E"])
+def test_parse_log_ends_the_last_traceback(line):
+    text = log_of("____ a ____", "t.py:3: ValueError", line, "Post job cleanup.", "FAILED t.py::a - ValueError")
+    assert logs.parse_log(text)[0]["traceback"] == "t.py:3: ValueError"
+
+
+def test_parse_log_names_windows_files_like_others():
+    found = logs.parse_log(log_of("..\\tests\\t.py::a PASSED [ 50%]", "..\\tests\\t.py::b[c\\d] FAILED [100%]",
+                                  "FAILED ..\\tests\\t.py::b[c\\d] - ValueError"))
+    assert [(f["test"], f["ran_before"]) for f in found] == [("../tests/t.py::b[c\\d]", ["../tests/t.py::a"])]
+
+
+def test_parse_log_with_only_verbose_lines():
+    found = logs.parse_log(log_of("[gw0] [ 25%] PASSED t.py::a", "[gw0] [ 50%] FAILED t.py::b",
+                                  "=== FAILURES ===", "____ b ____", "E   ValueError: x", "t.py:3: ValueError"))
+    assert [(f["test"], f["message"], f["ran_before"]) for f in found] == [("t.py::b", "ValueError: x", ["t.py::a"])]
+
+
+def test_parse_log_tells_retried_tests_apart():
+    found = logs.parse_log(log_of(
+        "t.py::a RERUN   [ 50%]", "t.py::a PASSED   [ 50%]", "t.py::b RERUN   [100%]", "t.py::b FAILED   [100%]",
+        "RERUN t.py::a", "FAILED t.py::b - ValueError"))
+    assert {f["test"]: (f["retried"], f["failed_together"]) for f in found} == {
+        "t.py::a": (True, 1), "t.py::b": (False, 1)}
+
+
+class FakeGitHub:
+    """Answers the scanner's requests. Every run is (id, branch, attempts), oldest first; an attempt is
+    a dict of job name -> log lines when it failed, or None when it passed."""
+
+    def __init__(self, *runs, minutes=10, days_ago=2, changed=("t.py",)):
+        self.runs, self.minutes, self.calls, self.changed = {str(r[0]): r for r in runs}, minutes, [], changed
+        self.day = date.today() - timedelta(days=days_ago)
+
+    def run(self, id, branch, attempts):
+        return {"id": id, "workflow_id": 5, "head_sha": f"c{id}", "head_branch": branch,
+                "run_attempt": len(attempts), "head_repository": {"full_name": "o/r"},
+                "conclusion": "failure" if any(attempts[-1].values()) else "success",
+                "created_at": f"{self.day}T{id:02}:00:00Z", "run_started_at": "2025-01-01T00:00:00Z",
+                "updated_at": f"2025-01-01T00:{self.minutes:02}:00Z"}
+
+    def __call__(self, path):
+        self.calls.append(path)
+        if "workflows?" in path:
+            return json.dumps({"workflows": [
+                {"id": 5, "state": "active", "path": ".github/workflows/test.yml"},
+                {"id": 6, "state": "active", "path": "dynamic/codeql"}]})
+        if "/git/trees/" in path:
+            return json.dumps({"tree": [{"path": p} for p in ("docs", "lib/t.py", "lib/conftest.py", "u/conftest.py")]})
+        if "/commits?" in path:
+            changed = any(f"path=lib/{name}&" in path for name in self.changed)
+            when = f"{date.today()}T00:00:00Z" if changed else "2020-01-01T00:00:00Z"
+            return json.dumps([{"sha": "f" * 40, "commit": {"message": "Fix x\n\nbody", "committer": {"date": when}}}])
+        if "/workflows/5/runs?" in path:
+            runs = [r for r in (self.run(*r) for r in self.runs.values()) if f"status={r['conclusion']}" in path]
+            if "created=" in path:
+                first, last = path.split("created=")[1].split("..")
+                runs = [r for r in runs if first <= r["created_at"] <= last]
+            return json.dumps({"workflow_runs": runs})
         if path.endswith("/logs"):
-            return log_of(*logs[path.split("/")[-2]])
-        run = path.split("/runs/")[1].split("/")[0]
-        return json.dumps({"jobs": [{"id": run, "name": "tests", "conclusion": "failure", "html_url": "u"}]})
+            id, attempt, name = path.split("/")[-2].split("-")
+            return log_of(*(self.runs[id][2][int(attempt)][name] or ()))
+        id = path.split("/runs/")[1].split("/")[0]
+        attempts = self.runs[id][2]
+        n = int(path.split("/attempts/")[1].split("/")[0]) - 1 if "/attempts/" in path else len(attempts) - 1
+        return json.dumps({"total_count": len(attempts[n]), "jobs": [
+            {"id": f"{id}-{n}-{name}", "name": name, "html_url": "u", "conclusion": "failure" if log else "success"}
+            for name, log in attempts[n].items()]})
 
-    tests = ci.scan("o/r", fetch=fetch)["tests"]
+
+def test_scan_ranks_mass_failures_last():
+    mass = [f"FAILED t.py::mass{i} - OSError" for i in range(12)] + ["FAILED t.py::both - OSError"]
+    github = FakeGitHub((1, "a", [{"test": mass}, {"test": None}]),
+                        (2, "b", [{"test": ["FAILED t.py::both - ValueError: real"]}, {"test": None}]),
+                        (3, "c", [{"test": ["FAILED t.py::alone - ValueError"]}, {"test": None}]))
+    tests = ci.scan("o/r", fetch=github)["tests"]
     assert [t["test"] for t in tests[:2]] == ["t.py::both", "t.py::alone"]
     assert tests[0]["failures"][0]["message"] == "ValueError: real"  # the clearer of its two failures
     assert [t["crowd"] for t in tests] == [False, False] + [True] * 12
@@ -245,7 +337,7 @@ def test_scan_ranks_mass_failures_last():
     ("SSLWantWriteError(3, 'x') [single exception in ExceptionGroup]", "SSLWantWriteError"),
     ("pkg.Boom", "Boom"), ("AssertionErr...", None), ("no idea what", None), (None, None)])
 def test_error_type(message, expected):
-    assert ci.error_type(message) == expected
+    assert logs.error_type(message) == expected
 
 
 def test_case_matches_installed_copy(tmp_path):
@@ -255,33 +347,133 @@ def test_case_matches_installed_copy(tmp_path):
     assert cli._pick_case(cases, "src/trio/test_ssl.py::test_x")[0] == "src/trio/test_ssl.py::test_x"
     with pytest.raises(ShakedownError):
         cli._pick_case(cases, "test_other.py::test_y")
+    fixed, open_ = ({"test": f"t.py::{name}", "failures": [{}], "changed_since": change}
+                    for name, change in (("a", {"commit": "c"}), ("b", None)))
+    cases.write_text(json.dumps({"tests": [fixed, open_]}))
+    assert cli._pick_case(cases, None)[0] == "t.py::b"
     cases.write_text('{"tests": []}')
     with pytest.raises(ShakedownError, match="lists no tests"):
         cli._pick_case(cases, None)
 
 
 def test_parse_ignores_other_failures():
-    assert ci.parse_log(log_of("FAILED to connect", "npm ERR! FAILED", "make: *** Error 1")) == []
+    assert logs.parse_log(log_of("FAILED to connect", "npm ERR! FAILED", "make: *** Error 1")) == []
 
 
-def test_scan_reads_only_failed_attempts():
-    calls = []
+X, Y = ["FAILED t.py::x - ValueError: bad"], ["FAILED t.py::y - KeyError"]
 
-    def fetch(path):
-        calls.append(path)
-        if "runs?" in path:
-            return json.dumps({"workflow_runs": [
-                {"id": 1, "run_attempt": 2, "head_sha": "abc"},
-                {"id": 2, "run_attempt": 1, "head_sha": "def"}]})
+
+def test_scan_reads_only_jobs_that_were_fixed_by_a_rerun():
+    github = FakeGitHub((1, "a", [{"test": X, "lint": None}, {"test": None, "lint": None}]),
+                        (2, "a", [{"test": None}]),
+                        (3, "a", [{"test": X, "docs": Y}, {"test": None, "docs": Y}]))
+    tests = ci.scan("o/r", fetch=github)["tests"]
+    assert [(t["test"], t["count"], t["evidence"]) for t in tests] == [("t.py::x", 2, ci.RERUN)]
+    assert tests[0]["last_failed"] == str(github.day)
+    assert tests[0]["changed_since"] == {"commit": "f" * 9, "title": "Fix x", "file": "lib/t.py"}
+    read = [c for c in github.calls if c.endswith("/logs")]
+    assert not any("1-0-lint" in c or "/jobs/2-" in c or "3-0-docs" in c for c in read)
+
+
+def test_scan_compares_branches():
+    ok = {"test": None}
+    github = FakeGitHub((1, "a", [{"test": X}]), (2, "a", [{"test": X + Y}]), (3, "b", [ok]), (4, "c", [{"test": X}]))
+    tests = ci.scan("o/r", fetch=github)["tests"]
+    assert [(t["test"], t["branches"], t["evidence"]) for t in tests] == [("t.py::x", 2, ci.BRANCHES)]
+    # Nothing passed in between: the main branch may simply have been broken.
+    github = FakeGitHub((1, "z", [ok]), (2, "a", [{"test": X}]), (3, "b", [{"test": X}]), (4, "c", [ok]))
+    assert ci.scan("o/r", fetch=github)["tests"] == []
+
+
+def test_scan_ignores_optional_jobs_that_always_fail():
+    class Optional(FakeGitHub):
+        def run(self, id, branch, attempts):
+            return {**super().run(id, branch, attempts), "conclusion": "success" if id == 2 else "failure"}
+
+    github = Optional((1, "a", [{"test": None, "nightly": X}]), (2, "b", [{"test": None, "nightly": X}]),
+                      (3, "c", [{"test": None, "nightly": X}]))
+    assert ci.scan("o/r", fetch=github)["tests"] == []
+
+
+@pytest.mark.parametrize("changed, expected", [(["conftest.py"], "lib/conftest.py"), ([], None)])
+def test_scan_notices_a_fix_in_conftest(changed, expected):
+    github = FakeGitHub((1, "a", [{"test": X}, {"test": None}]), changed=changed)
+    change = ci.scan("o/r", fetch=github)["tests"][0]["changed_since"]
+    assert (change and change["file"]) == expected
+    assert not any("path=u/" in c for c in github.calls)
+
+
+def test_scan_asks_every_question_once():
+    many = [f"FAILED t.py::x{i} - ValueError" for i in range(9)]
+    github = FakeGitHub((1, "a", [{"test": many}]), (2, "b", [{"test": None}]), (3, "c", [{"test": many}]))
+    assert len(ci.scan("o/r", fetch=github)["tests"]) == 9
+    assert max(github.calls.count(c) for c in github.calls if "path=" in c or "created=" in c) == 1
+
+
+def test_scan_checks_the_first_tests_of_each_kind_for_a_fix():
+    runs = [(i, f"b{i}", [{"test": [f"FAILED t.py::p{i}{j} - ValueError" for j in range(9)]}, {"test": None}])
+            for i in range(1, 7)]
+    github = FakeGitHub((7, "x", [{"test": X}]), *runs, (8, "y", [{"test": None}]), (9, "z", [{"test": X}]))
+    tests = ci.scan("o/r", fetch=github)["tests"]
+    checked = [t["evidence"] for t in tests if t["changed_since"]]
+    assert len(tests) == 55 and checked == [ci.RERUN] * ci.SHOWN + [ci.BRANCHES]
+
+
+def test_scan_stops_at_the_request_limit():
+    def fetch(path, github=FakeGitHub((1, "a", [{"test": X}, {"test": None}]))):
         if path.endswith("/logs"):
-            return log_of("FAILED t.py::x - ValueError: bad")
-        return json.dumps({"jobs": [
-            {"id": 7, "name": "tests", "conclusion": "failure", "html_url": "u"},
-            {"id": 8, "name": "lint", "conclusion": "success", "html_url": "v"}]})
+            raise ci.LimitReached("limit")
+        return github(path)
 
-    result = ci.scan("o/r", fetch=fetch)
-    assert [t["test"] for t in result["tests"]] == ["t.py::x"]
-    assert not any("/jobs/8/" in c or "/runs/2/" in c for c in calls)
+    with pytest.raises(ci.LimitReached):
+        ci.scan("o/r", fetch=fetch)
+
+
+def test_scan_ignores_runs_where_many_jobs_failed():
+    broken = {f"test{i}": X for i in range(4)}
+    github = FakeGitHub((1, "a", [broken]), (2, "b", [{"test": None}]), (3, "c", [broken]))
+    assert ci.scan("o/r", fetch=github)["tests"] == []
+
+
+def test_scan_finds_tests_that_pytest_retried():
+    class Retrying(FakeGitHub):
+        def __call__(self, path):
+            if path.endswith("/logs") and "/jobs/2-" in path:
+                return log_of("plugins: rerunfailures-15.0", "t.py::z RERUN [ 50%]", "t.py::z PASSED [ 50%]")
+            return super().__call__(path)
+
+    github = Retrying((1, "a", [{"test 3.12": ["plugins: xdist-3, rerunfailures-15.0", *X]}]),
+                      (2, "b", [{"test 3.13": None}]))
+    tests = ci.scan("o/r", fetch=github)["tests"]
+    assert [(t["test"], t["evidence"]) for t in tests] == [("t.py::z", ci.RETRY)]
+
+
+@pytest.mark.parametrize("case", [{"minutes": 1}, {"days_ago": 95}])
+def test_scan_skips_quick_workflows_and_deleted_logs(case):
+    github = FakeGitHub((1, "a", [{"test": X}, {"test": None}]), **case)
+    assert ci.scan("o/r", fetch=github)["runs"] == 0
+
+
+def test_scan_spends_its_limit_on_test_logs():
+    lint = [(i, f"b{i}", [{f"lint{'abcdef'[i]}": ["nothing"]}, {f"lint{'abcdef'[i]}": None}]) for i in range(1, 4)]
+    github = FakeGitHub((0, "a", [{"test": X}, {"test": None}]), *lint)
+    assert [t["test"] for t in ci.scan("o/r", max_jobs=2, fetch=github)["tests"]] == ["t.py::x"]
+
+
+def test_stuck_request_is_tried_again(monkeypatch):
+    limits = []
+
+    def run(command, timeout, **_):
+        limits.append(timeout)
+        if len(limits) == 1:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 0, b"answer", b"")
+
+    monkeypatch.setattr(ci.subprocess, "run", run)
+    assert ci._gh("repos/o/r/commits") == "answer" and len(limits) == 2
+    limits.clear()
+    with pytest.raises(ShakedownError, match="did not finish"):
+        ci._gh("repos/o/r/actions/jobs/1/logs")
 
 
 def test_scan_rejects_bad_repo_name():
@@ -299,12 +491,12 @@ def test_html_escapes_test_output():
 
 
 def test_repro_command_parses_back_to_the_same_condition():
-    cond = Condition(3, 4, "2025-01-01", "UTC0", "2", 0.5, ("a.py:F.g", "b.py:h"), 0.4, 4, True, 8,
+    cond = Condition(3, 4, "2025-01-01", "UTC0", "2", 0.5, 0.6, ("a.py:F.g", "b.py:h"), 0.4, 4, True, 8,
                      ("t.py::a", "t.py::b"))
     args = cli.build_parser().parse_args(["run", "t.py::x", *cond.flags()])
     assert (args.hash_seed, args.rng_seed, args.clock, args.tz) == (3, 4, "2025-01-01", "UTC0")
-    assert (args.network, args.thread_delay, args.copies, args.in_turn, args.load) == (
-        "2", 0.5, 4, True, 8)
+    assert (args.network, args.thread_delay, args.io_delay, args.copies, args.in_turn, args.load) == (
+        "2", 0.5, 0.6, 4, True, 8)
     assert (tuple(args.after), tuple(args.pause_at), args.pause) == (cond.after, cond.pause_at, 0.4)
 
 
@@ -386,3 +578,15 @@ def test_chatgpt_without_codex(monkeypatch):
 def test_ollama_model_names(monkeypatch, engine, model):
     monkeypatch.setattr(explain, "ask_ollama", lambda prompt, m: m)
     assert explain.explain(diagnose(lambda c: c.hash_seed == 1), engine) == model
+
+
+def test_markdown_gives_an_ordinary_command_where_it_can():
+    case = {"url": "https://ci/1", "error_type": "AssertionError"}
+    text = report.markdown(diagnose(lambda c: c.hash_seed == 1, ci=case))
+    assert "PYTHONHASHSEED=1 pytest t.py::victim" in text and "10 of 10" in text and "https://ci/1" in text
+    order = report.markdown(diagnose(lambda c: "t.py::a b" in c.after, suite=["t.py::a b", "t.py::victim"]))
+    assert "pytest 't.py::a b' t.py::victim" in order
+    seed = report.markdown(diagnose(lambda c: c.rng_seed == 1))
+    assert "shakedown run t.py::victim --rng-seed 1" in seed
+    with pytest.raises(ShakedownError):
+        report.markdown(diagnose(lambda c: False))

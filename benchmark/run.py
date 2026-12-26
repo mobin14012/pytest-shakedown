@@ -91,6 +91,35 @@ def test_it():
     t.join()
     assert got == [True]
 """),
+    "sleeps, then expects the reply": ("io", """
+import asyncio
+async def echo(reader, writer):
+    writer.write(await reader.read(9)); writer.close()
+async def ask():
+    server = await asyncio.start_server(echo, "127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+    got = []
+    async def listen(): got.append(await reader.read(9))
+    task = asyncio.create_task(listen())
+    writer.write(b"hi")
+    await asyncio.sleep(0.2)
+    writer.close(); server.close(); task.cancel()
+    return got
+def test_it(): assert asyncio.run(ask()) == [b"hi"]
+"""),
+    "healthy: waits for the reply": (None, """
+import asyncio
+async def echo(reader, writer):
+    writer.write(await reader.read(9)); writer.close()
+async def ask():
+    server = await asyncio.start_server(echo, "127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+    writer.write(b"hi")
+    reply = await reader.read(9)
+    writer.close(); server.close()
+    return reply
+def test_it(): assert asyncio.run(ask()) == b"hi"
+"""),
     "healthy: signal is remembered": (None, """
 ready = threading.Event()
 def wait_for_signal(): return ready.wait(5)
