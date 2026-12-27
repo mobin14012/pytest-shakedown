@@ -7,8 +7,9 @@ _STAMP = re.compile(r"^\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z ?")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _WORD = r"(PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS|RERUN)"
 _SUMMARY = re.compile(r"^(FAILED|ERROR|RERUN) (\S+\.py::.+?)(?: - (.*))?$")
-_VERBOSE = re.compile(rf"^(\S+\.py::.+?) {_WORD}\b.*\[ *\d+%\]$")
-_XDIST = re.compile(rf"^\[(gw\d+)\] \[ *\d+%\] {_WORD} (\S+\.py::.+?)\s*(?:\[ *\d+%\])?$")
+_VERBOSE = re.compile(rf"^(\S+\.py::.+?)(?: <- \S+)? {_WORD}\b.*\[ *\d+%\]$")
+# '<- file.py' says where an inherited test was written. Some plugins print the name and result once more.
+_XDIST = re.compile(rf"^\[(gw\d+)\] \[ *\d+%\] {_WORD} (\S+\.py::.+?)(?: <- \S+)?\s*(?:\[ *\d+%\]|\3 \[[A-Z]+\].*)?$")
 _SEED = re.compile(r"Using --randomly-seed=(\d+)")
 _PLATFORM = re.compile(r"^platform (\S+) -- Python (\S+?),")
 _SESSION = re.compile(r"^=+ test session starts")

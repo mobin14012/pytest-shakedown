@@ -27,6 +27,7 @@ CROWD = 10  # more failures than this in one job usually means the machine was b
 FEW = 3  # a change that breaks something usually fails more jobs of a run than this
 MIN_SECONDS = 90  # workflows that finish sooner label, lint or triage
 WORKERS = 6  # downloads at the same time
+GAPS = 6  # times between two failures of a test to look at
 SHOWN = 25  # tests of each kind to print, and to check for a later fix
 LOG_SECONDS, LIST_SECONDS = 180, 25  # time limits for one download
 LOGS_KEPT = timedelta(days=90)  # GitHub deletes older ones, unless a project chose otherwise
@@ -261,21 +262,36 @@ class _Scan:
                 "crowd": failures[0]["failed_together"] > CROWD, "failures": failures}
 
     def comes_and_goes(self, failures):
-        """Did it fail on several branches, while the same job passed in a run in between?"""
+        """Did it fail on several branches, while the same job passed in between most of the failures?
+
+        A test that was simply broken for a while fails in every run until somebody repairs it.
+        """
         if len({f["branch"] for f in failures}) < 2:
             return False
-        times = sorted(f["ran_at"] for f in failures)
+        times = sorted({f["ran_at"] for f in failures})
+        gaps = list(zip(times, times[1:]))
+        if len(gaps) > GAPS:
+            gaps = [gaps[i * len(gaps) // GAPS] for i in range(GAPS)]
         jobs = {}
         for failure in failures:
             jobs.setdefault(failure["workflow"], set()).add(failure["job"])
-        return any(names & self.once(self.passed_between, flow, times[0], times[-1])
-                   for flow, names in jobs.items())
+        commits = {f["commit"] for f in failures}
+        passed = sum(self.passed_between(jobs, commits, *gap) for gap in gaps)
+        return 2 * passed > len(gaps)
 
-    def passed_between(self, flow, first, last):
-        """Names of jobs that passed. A run can pass although an optional job in it always fails."""
-        runs = self.get(f"workflows/{flow}/runs?status=success&per_page=3&created={first}..{last}")["workflow_runs"]
-        return {job["name"] for run in runs for job in self.jobs(f"{run['id']}/") or ()
-                if job["conclusion"] == "success"}
+    def passed_between(self, jobs, failed, first, last):
+        """Did one of these jobs pass, on a commit that is not one of the failed ones?"""
+        return any(names & passed and commit not in failed
+                   for flow, names in jobs.items() for status in ("success", "failure")
+                   for commit, passed in self.once(self.passed_jobs, flow, status, first, last))
+
+    def passed_jobs(self, flow, status, first, last):
+        """Names of the jobs that passed in some runs of that time. A run can fail because of one other job,
+        or pass although an optional job in it always fails."""
+        path = f"workflows/{flow}/runs?status={status}&per_page=3&created={first}..{last}"
+        return [(run["head_sha"], {job["name"] for job in self.jobs(f"{run['id']}/") or ()
+                                   if job["conclusion"] == "success"})
+                for run in self.get(path)["workflow_runs"]]
 
     # -- is it fixed already? --------------------------------------------------
     def python_files(self):

@@ -365,7 +365,12 @@ class Doctor:
 
         def breaks(points):
             cond = Condition(pause_at=tuple(points))
-            return all(self.sample("pauses", "screen", cond, 1).fails for _ in range(2))
+            for _ in range(2):
+                trial = self.sample("pauses", "screen", cond, 1)
+                # A pause can also break a test in ways that never happen in CI, such as a hang.
+                if not trial.fails or self.same_as_ci(trial) is False:
+                    return False
+            return True
 
         # Slowing both sides of a race equally hides it, and the two sides are
         # usually called close together. So put neighbours in different groups.

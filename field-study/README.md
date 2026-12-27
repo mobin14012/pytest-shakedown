@@ -17,12 +17,12 @@ I looked closely at six of them.
 
 Many large projects never press "re-run", so the first scan found nothing in 47 of the most famous ones. Version 0.3
 reads the history of each workflow separately, and also looks for tests that fail on unrelated branches while the same
-job passes in between. On 26 and 27 December it scanned 36 large projects and read 1,487 job logs from the last
+job passes in between. On 26 and 27 December it scanned 42 large projects and read 1,820 job logs from the last
 90 days:
 
-- 142 flaky tests in 27 projects, listed in [second-scan.csv](second-scan.csv)
-- 93 of them are proven (they passed on a re-run or on pytest's own retry), and 49 are probably flaky
-- 643 more failed only together with over 10 others, and are not counted
+- 153 flaky tests in 30 projects, listed in [second-scan.csv](second-scan.csv)
+- 110 of them are proven (they passed on a re-run or on pytest's own retry), and 43 are probably flaky
+- 187 more failed only together with over 10 others, and are not counted
 
 The scanner's findings can be compared with what the projects did in the same weeks. These five were fixed there
 independently of this scan:
@@ -35,8 +35,9 @@ independently of this scan:
 | MLflow `test_async_bulk_export` | 2 re-runs, 8 and 16 December | [29456](https://github.com/mlflow/mlflow/pull/29456), 24 December |
 | Reflex `test_parse_requirement` | 10 re-runs on 9 branches, 19 to 21 December | [8426](https://github.com/reflex-dev/reflex/pull/8426), 23 December |
 
-This does not say how many of the "probably flaky" ones are wrong. One example is probably `test_hits` in networkx: it
-started to fail with new versions of its dependencies, and some runs that passed in between were trying out the fix.
+This does not say how many of the "probably flaky" ones are wrong. At first the scanner only asked for one passing run
+between the failures. Then it also listed tests that were simply broken for some days, such as `test_hits` in networkx and
+several in Keras after a new version of PyTorch. Now the job must have passed in between most of the failures.
 
 ## Hypothesis: a flaky test, cause found and fixed
 
@@ -122,14 +123,26 @@ for an unknown reason.
 - [sphinx.patch](sphinx.patch) makes the test use IPv4 and removes the limit. The test then passed 10 of 10 runs with late
   threads, and the whole file takes 11 s instead of 45 s on Windows.
 
+## python-telegram-bot: two flaky tests, cause found
+
+`test_schedule_job_exception` and `test_no_running_job_queue_warning[False]` failed in 5 CI jobs on 20 and 25 December,
+one of them on the main branch, with `NetworkError` or `TimedOut`. Tests in that folder are meant to work offline, but
+these two build a new application from the bot's token, and that contacts Telegram's server.
+
+[python-telegram-bot.patch](python-telegram-bot.patch) gives them the offline bot. Without a network they fail 10 of 10
+times before, and 0 of 10 times after (at commit 1cfa17d).
+
 ## Prefect: a flaky test, cause found
 
 `test_disconnect_redelivers_after_lease_expiry` failed on three branches on 22 and 23 December with `assert 3 == 2`. A
 message is lent to a worker for 0.05 s. When the first worker is still connected after that, it correctly gets the message a
 second time, and the test counts one delivery too many. All three CI logs show this order.
 
-A pause of 0.1 s before the disconnect makes it fail 10 of 10 times with the same error (at commit 07bc6a2). This was
-measured with a separate script.
+- From the CI case, `shakedown diagnose` with `pauses` finds two functions to slow down by 0.2 s: 10 of 10 runs fail with
+  CI's error, against 0 of 10 with a pause of 0 s (at commit 07bc6a2).
+- Without Shakedown, a pause of 0.1 s before the disconnect makes it fail 10 of 10 times with the same error.
+- This test also improved Shakedown. Another pause makes the test hang, and version 0.3 at first went after that. Now it
+  only follows failures with CI's error type, when that is known.
 
 ## rq: not reproduced
 
@@ -143,6 +156,6 @@ As of 27 December 2026:
 - Hypothesis: [pull request 5071](https://github.com/HypothesisWorks/hypothesis/pull/5071), merged on 24 December 2026
 - dramatiq: [issue 932](https://github.com/Bogdanp/dramatiq/issues/932), awaiting a reply
 - Luigi: [pull request 3536](https://github.com/spotify/luigi/pull/3536), awaiting a reply
-- openai-python: [issue 4562](https://github.com/openai/openai-python/issues/4562), awaiting a reply
-- Celery, Sphinx, Prefect: not reported yet
+- openai-python: [issue 4562](https://github.com/openai/openai-python/issues/4562); another user confirmed the cause and wrote a fix
+- Celery, Sphinx, Prefect, python-telegram-bot: not reported yet
 - JupyterHub: known as [issue 4830](https://github.com/jupyterhub/jupyterhub/issues/4830); the cause has not been reported there yet

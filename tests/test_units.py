@@ -155,6 +155,22 @@ def test_copies_are_not_blamed_for_plain_flakiness():
     assert blamed / 200 < 0.03
 
 
+def test_pauses_look_for_the_failure_seen_in_ci():
+    class Hangs(FakeRunner):  # a pause in f1 makes the test hang, one in f2 breaks it like in CI
+        def run(self, nodeid, cond):
+            if "app.py:f1" in cond.pause_at and cond.pause:
+                return Outcome(True, "Timeout", "no result after 120s")
+            return super().run(nodeid, cond)
+
+    def found(ci):
+        fake = Hangs(lambda c: "app.py:f2" in c.pause_at and bool(c.pause))
+        cause = Doctor(fake, "t.py::victim", axes=["pauses"], ci=ci).diagnose().causes[0]
+        return cause.failing.condition.pause_at, cause.matches_ci
+
+    assert found({"error_type": "AssertionError"}) == (("app.py:f2",), True)
+    assert found({"error_type": "Timeout"}) == (("app.py:f1",), True)
+
+
 def test_colliding_copies_are_found():
     d = diagnose(lambda c: c.copies > 1 and not c.in_turn)
     assert d.causes[0].axis == "copies"
@@ -270,6 +286,25 @@ def test_parse_log_with_only_verbose_lines():
     assert [(f["test"], f["message"], f["ran_before"]) for f in found] == [("t.py::b", "ValueError: x", ["t.py::a"])]
 
 
+def test_parse_log_when_a_plugin_prints_the_name_again():
+    log = "\n".join((
+        "[gw5] [ 50%] RERUN tests/t.py::T::test_a tests/t.py::T::test_a [SKIPPED] 0.15s",
+        "[gw5] [ 50%] PASSED tests/t.py::T::test_a tests/t.py::T::test_a [PASSED] 0.25s",
+        "[gw5] [100%] FAILED tests/t.py::test_b[x y] tests/t.py::test_b[x y] [FAILED] 0.29s"))
+    found = {f["test"]: f for f in logs.parse_log(log)}
+    assert {test: f["retried"] for test, f in found.items()} == {"tests/t.py::T::test_a": True, "tests/t.py::test_b[x y]": False}
+    assert found["tests/t.py::test_b[x y]"]["ran_before"] == ["tests/t.py::T::test_a"]
+
+
+def test_parse_log_with_inherited_tests():
+    found = logs.parse_log(log_of(
+        "[gw1] [ 10%] PASSED t.py::T::a <- common.py", "[gw1] [ 20%] RERUN t.py::T::b <- common.py t.py::T::b [SKIPPED] 0.2s",
+        "[gw1] [ 30%] FAILED t.py::T::c <- common.py", "FAILED t.py::T::c - ValueError"))
+    assert [(f["test"], f["ran_before"]) for f in found] == [("t.py::T::c", ["t.py::T::a"]), ("t.py::T::b", [])]
+    found = logs.parse_log(log_of("t.py::T::a <- common.py PASSED [ 50%]", "t.py::T::c <- common.py FAILED [100%]"))
+    assert [(f["test"], f["ran_before"]) for f in found] == [("t.py::T::c", ["t.py::T::a"])]
+
+
 def test_parse_log_tells_retried_tests_apart():
     found = logs.parse_log(log_of(
         "t.py::a RERUN   [ 50%]", "t.py::a PASSED   [ 50%]", "t.py::b RERUN   [100%]", "t.py::b FAILED   [100%]",
@@ -383,6 +418,26 @@ def test_scan_compares_branches():
     # Nothing passed in between: the main branch may simply have been broken.
     github = FakeGitHub((1, "z", [ok]), (2, "a", [{"test": X}]), (3, "b", [{"test": X}]), (4, "c", [ok]))
     assert ci.scan("o/r", fetch=github)["tests"] == []
+
+
+def test_scan_ignores_tests_that_were_broken_for_a_while():
+    ok, bad = [{"test": None}], [{"test": X}]
+    # Only the branch with the fix passes. The first failure was the change that announced the trouble.
+    broken = FakeGitHub((1, "a", bad), (2, "b", ok), (3, "c", bad), (4, "d", bad), (5, "fix", ok),
+                        (6, "e", bad), (7, "f", bad), (8, "g", bad), (9, "h", ok))
+    assert ci.scan("o/r", fetch=broken)["tests"] == []
+    # It came and went once, and then stayed broken.
+    broken = FakeGitHub((1, "a", bad), (2, "b", ok), (3, "c", bad), (4, "d", bad), (5, "e", ok))
+    assert ci.scan("o/r", fetch=broken)["tests"] == []
+    # Here two failures follow each other by chance.
+    flaky = FakeGitHub((1, "a", bad), (2, "b", ok), (3, "c", bad), (4, "d", bad), (5, "e", ok), (6, "f", bad))
+    assert [t["test"] for t in ci.scan("o/r", fetch=flaky)["tests"]] == ["t.py::x"]
+
+
+def test_scan_sees_a_job_pass_in_a_run_that_failed():
+    mixed = [{"test": None, "docs": ["make: *** Error 1"]}]
+    github = FakeGitHub((1, "a", [{"test": X}]), (2, "b", mixed), (3, "c", [{"test": X}]), (4, "d", [{"test": None}]))
+    assert [t["test"] for t in ci.scan("o/r", fetch=github)["tests"]] == ["t.py::x"]
 
 
 def test_scan_ignores_optional_jobs_that_always_fail():
