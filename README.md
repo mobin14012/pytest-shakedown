@@ -126,9 +126,12 @@ tests in 46 of them. Version 0.3 also compares branches. On 42 large projects,
 such as pandas, scikit-learn and Sphinx, it found 153 flaky tests in 30. In five cases checked so far
 (scikit-learn, Streamlit, CrewAI, MLflow, Reflex), the project fixed the same test in the same weeks. So far the study has led to
 [a fix merged into Hypothesis](https://github.com/HypothesisWorks/hypothesis/pull/5071). Awaiting a reply:
-[a fix for Luigi](https://github.com/spotify/luigi/pull/3536), and reports for
-[dramatiq](https://github.com/Bogdanp/dramatiq/issues/932) and
-[openai-python](https://github.com/openai/openai-python/issues/4562).
+fixes for [Sphinx](https://github.com/sphinx-doc/sphinx/pull/15032),
+[python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot/pull/5481) and
+[Luigi](https://github.com/spotify/luigi/pull/3536), and reports for
+[Prefect](https://github.com/PrefectHQ/prefect/issues/24648), [Celery](https://github.com/orgs/celery/discussions/11320),
+[openai-python](https://github.com/openai/openai-python/issues/4562) and
+[dramatiq](https://github.com/Bogdanp/dramatiq/issues/932).
 
 ## Limits
 

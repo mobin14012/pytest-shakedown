@@ -157,5 +157,8 @@ As of 27 December 2026:
 - dramatiq: [issue 932](https://github.com/Bogdanp/dramatiq/issues/932), awaiting a reply
 - Luigi: [pull request 3536](https://github.com/spotify/luigi/pull/3536), awaiting a reply
 - openai-python: [issue 4562](https://github.com/openai/openai-python/issues/4562); another user confirmed the cause and wrote a fix
-- Celery, Sphinx, Prefect, python-telegram-bot: not reported yet
+- Sphinx: [pull request 15032](https://github.com/sphinx-doc/sphinx/pull/15032), awaiting a reply
+- python-telegram-bot: [pull request 5481](https://github.com/python-telegram-bot/python-telegram-bot/pull/5481), awaiting a reply
+- Prefect: [issue 24648](https://github.com/PrefectHQ/prefect/issues/24648), awaiting a reply
+- Celery: [discussion 11320](https://github.com/orgs/celery/discussions/11320), awaiting a reply
 - JupyterHub: known as [issue 4830](https://github.com/jupyterhub/jupyterhub/issues/4830); the cause has not been reported there yet
