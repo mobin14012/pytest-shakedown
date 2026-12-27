@@ -1,4 +1,4 @@
-"""Terminal and HTML views of a diagnosis."""
+"""Terminal, HTML and Markdown views of a diagnosis."""
 from __future__ import annotations
 
 import os
@@ -7,7 +7,10 @@ import subprocess
 from html import escape
 
 from .engine import ADVICE
+from .runner import Condition, ShakedownError
 from .stats import wilson
+
+HOME = "https://github.com/mobin14012/pytest-shakedown"
 
 VERDICTS = {
     "cause-found": "Cause found",
@@ -20,6 +23,17 @@ VERDICTS = {
 def command(nodeid, condition):
     argv = ["shakedown", "run", nodeid, *condition.flags()]
     return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+
+
+def plain_command(nodeid, condition):
+    """The same without Shakedown, where one ordinary command is enough. For people who don't have it."""
+    if condition.hash_seed is not None and condition == Condition(hash_seed=condition.hash_seed):
+        return f"PYTHONHASHSEED={condition.hash_seed} pytest {shlex.quote(nodeid)}"
+    if condition.tz and condition == Condition(tz=condition.tz):
+        return f"TZ={condition.tz} pytest {shlex.quote(nodeid)}"
+    if condition.after and condition == Condition(after=condition.after):
+        return shlex.join(["pytest", *condition.after, nodeid])
+    return None
 
 
 def _ci_note(cause):
@@ -58,6 +72,29 @@ def text(d):
         lines.append("Stopped at the time budget before trying everything. Raise it with --budget.")
     lines.append(f"{d.runs} runs in {d.seconds:.0f}s")
     return "\n".join(lines)
+
+
+def markdown(d):
+    """The start of a bug report: what was measured, without guessing at the fix."""
+    if not d.causes:
+        raise ShakedownError("no cause was found, so there is nothing to report")
+    cause = d.causes[0]
+    error = next(o for o in cause.failing.outcomes if o.failed)
+    said = f"{error.type}: {error.message}".strip().splitlines()[0]
+    lines = [f"`{d.nodeid}` is flaky.", "", f"**What makes it fail:** {cause.title.lower()}", "",
+             "| Condition | Failed runs |", "|---|---|"]
+    for trial in (cause.failing, cause.passing):
+        what = trial.condition.describe().replace("|", "\\|")
+        lines.append(f"| {what} | {trial.fails} of {trial.n} |")
+    lines += ["", "Every run was a new process, and the two conditions took turns.", "", "```", said, "```", ""]
+    if d.ci and d.ci.get("url"):
+        lines += [f"It failed in CI as well: {d.ci['url']}. {_ci_note(cause) or ''}".rstrip(), ""]
+    lines += ["**To reproduce:**", "", "```console"]
+    if plain := plain_command(d.nodeid, cause.failing.condition):
+        lines.append(plain)
+    else:
+        lines += [f"pip install git+{HOME}", command(d.nodeid, cause.failing.condition)]
+    return "\n".join([*lines, "```", "", f"Measured with [Shakedown]({HOME}).", ""])
 
 
 CSS = """
@@ -122,8 +159,8 @@ def html(d):
         parts.append("<h2>The CI failure</h2><p>"
                      f'<a href="{escape(d.ci.get("url") or "", quote=True)}">'
                      f'{escape(d.ci.get("job") or "job")}</a> failed at '
-                     f'{escape(d.ci.get("failed_at") or "an unknown time")}, then passed when re-run '
-                     "on the same commit.</p>"
+                     f'{escape(d.ci.get("failed_at") or "an unknown time")}. It '
+                     f'{escape(d.ci.get("evidence") or "passed on re-run")}.</p>'
                      f"<pre>{escape(d.ci.get('message') or 'no message in the log')}</pre>")
     parts.append("<h2>Every condition tried</h2><div class='wrap'><table><tr><th>Condition<th>Phase"
                  "<th>Failed</tr>")

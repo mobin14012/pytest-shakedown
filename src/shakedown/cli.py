@@ -41,8 +41,8 @@ def build_parser():
 
     p = sub.add_parser("scan", help="find proven flakes in a repo's GitHub Actions history")
     p.add_argument("repo", metavar="OWNER/REPO")
-    p.add_argument("--pages", type=_positive, default=3, help="pages of 100 runs to search (default 3)")
-    p.add_argument("--max-jobs", type=_positive, default=40, help="failed job logs to read (default 40)")
+    p.add_argument("--pages", type=_positive, default=1, help="pages of 100 runs to search in each test workflow (default 1)")
+    p.add_argument("--max-jobs", type=_positive, default=40, help="most logs of test jobs to read for each kind of evidence (default 40)")
     p.add_argument("-o", "--output", default="shakedown-cases.json")
 
     def project_options(p):
@@ -63,6 +63,7 @@ def build_parser():
                        "computer) or chatgpt[:MODEL] (sends the test's name and error to OpenAI)")
         p.add_argument("--html", default="shakedown-report.html", help="report file")
         p.add_argument("--json", help="also write the diagnosis as JSON")
+        p.add_argument("--issue", metavar="FILE", help="also write the result as Markdown, to start a bug report")
         p.add_argument("--open", action="store_true", help="open the report in a browser")
 
     p = sub.add_parser("diagnose", help="find out what makes a test fail")
@@ -82,6 +83,7 @@ def build_parser():
     p.add_argument("--tz")
     p.add_argument("--network", help="'block', or seconds of latency")
     p.add_argument("--thread-delay", type=float)
+    p.add_argument("--io-delay", type=float, help="seconds by which sockets and pipes answer late")
     p.add_argument("--pause-at", action="append", default=[], metavar="FILE:FUNCTION",
                    help="pause whenever this function of the project is entered (first 3 times)")
     p.add_argument("--pause", type=float, default=0.2, help="how long, in seconds (default 0.2)")
@@ -107,12 +109,21 @@ def _scan(args):
     if result["unreadable"]:
         print(f"{result['unreadable']} logs could not be read (GitHub deletes them after a while).")
     if not result["tests"]:
-        print(f"No flaky pytest tests found in {result['jobs_read']} failed jobs that later passed.")
+        print(f"No flaky pytest tests found in {result['jobs_read']} job logs.")
         return 1
-    print(f"\n{len(result['tests'])} flaky test(s): failed, then passed on the same commit\n")
     crowd = sum(t["crowd"] for t in result["tests"])
-    for t in [t for t in result["tests"] if not t["crowd"]][:25]:
-        print(f"{t['count']:>4}x  {t['test']}\n       {(t['failures'][0]['message'] or '')[:100]}")
+    proven = [t for t in result["tests"] if not t["crowd"] and t["evidence"] != ci.BRANCHES]
+    likely = [t for t in result["tests"] if not t["crowd"] and t["evidence"] == ci.BRANCHES]
+    for title, tests in (("proven flaky: failed, then passed on the same commit", proven),
+                         ("probably flaky: failed on unrelated branches, with passing runs in between", likely)):
+        if tests:
+            print(f"\n{len(tests)} {title}\n")
+        for t in tests[:ci.SHOWN]:
+            print(f"{t['count']:>4}x  {t['test']}\n       last on {t['last_failed']}  "
+                  f"{(t['failures'][0]['message'] or '')[:100]}")
+            if change := t["changed_since"]:
+                print(f"       maybe fixed: {change['file'].rsplit('/', 1)[-1]} changed in "
+                      f"{change['commit']} {change['title'][:80]}")
     if crowd:
         print(f"\n{crowd} more only failed together with over {ci.CROWD} others. That is usually a broken machine.")
     print(f"\nSaved to {args.output}. In a checkout of the project, run:"
@@ -125,6 +136,8 @@ def _pick_case(path, test):
         cases = json.loads(Path(path).read_text(encoding="utf-8"))["tests"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ShakedownError(f"cannot read cases from {path}: {exc}") from exc
+    if test is None:  # rather one that nobody has worked on since it failed
+        cases.sort(key=lambda case: bool(case.get("changed_since")))
     for case in cases:
         if test in (None, case["test"]):
             return case["test"], case["failures"][0]
@@ -153,6 +166,9 @@ def _diagnose(args, test, case, runner, suite=()):
     print(f"report: {page}")
     if args.json:
         Path(args.json).write_text(json.dumps(result.to_dict(), indent=1), encoding="utf-8")
+    if args.issue and result.causes:
+        Path(args.issue).write_text(report.markdown(result), encoding="utf-8")
+        print(f"text for a bug report: {args.issue}")
     if args.open:
         webbrowser.open(page.as_uri())
     if problem:
@@ -168,7 +184,7 @@ def _run(args):
             raise ShakedownError("--network takes 'block' or a number of seconds") from None
     condition = Condition(
         hash_seed=args.hash_seed, rng_seed=args.rng_seed, clock=args.clock, tz=args.tz,
-        network=args.network, thread_delay=args.thread_delay,
+        network=args.network, thread_delay=args.thread_delay, io_delay=args.io_delay,
         pause_at=tuple(args.pause_at), pause=args.pause, copies=args.copies,
         in_turn=args.in_turn, load=args.load,
         after=tuple(args.after))

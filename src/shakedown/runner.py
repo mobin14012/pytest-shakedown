@@ -31,6 +31,7 @@ class Condition:
     tz: str | None = None
     network: str | None = None  # "block", or seconds of added latency
     thread_delay: float | None = None
+    io_delay: float | None = None
     pause_at: tuple[str, ...] = ()  # functions, as "path.py:qualified.name"
     pause: float = 0.2  # seconds, on entry to each of them
     copies: int = 1
@@ -40,7 +41,7 @@ class Condition:
 
     def flags(self) -> list[str]:
         out = []
-        for name in ("hash_seed", "rng_seed", "clock", "tz", "network", "thread_delay"):
+        for name in ("hash_seed", "rng_seed", "clock", "tz", "network", "thread_delay", "io_delay"):
             value = getattr(self, name)
             if value is not None:
                 out += ["--" + name.replace("_", "-"), str(value)]
@@ -71,6 +72,8 @@ class Condition:
                          else f"network +{self.network}s latency")
         if self.thread_delay:
             parts.append(f"threads start {self.thread_delay}s late")
+        if self.io_delay:
+            parts.append(f"sockets and pipes answer {self.io_delay}s late")
         if self.pause_at:
             where = self.pause_at[0] if len(self.pause_at) == 1 else f"{len(self.pause_at)} functions"
             parts.append(f"{self.pause}s pause on entering {where}")
@@ -142,6 +145,7 @@ class Runner:
         env["SHAKEDOWN_PROBE"] = json.dumps({
             "out": str(out), "select": select, "rng_seed": cond.rng_seed, "clock": cond.clock,
             "network": cond.network, "thread_delay": cond.thread_delay,
+            "io_delay": cond.io_delay,
             "victim": select[-1] if select else None,
             "sweep": sweep, "sweep_seconds": sweep_seconds,
             "record_calls": record_calls, "pause_at": cond.pause_at, "pause": cond.pause,

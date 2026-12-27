@@ -137,6 +137,75 @@ def _patch_threads(delay):
     threading.Thread.start = start
 
 
+LATE_EVENTS = 20  # per event loop, so that a chatty protocol still finishes
+
+
+def _patch_io(delay):
+    """Hand sockets and pipes over late when they become ready: a legal, unlucky schedule.
+
+    Reaches everything built on `selectors` (asyncio, subprocess) and asyncio's own event loop on
+    Windows. Timers still go off on time, so a test that sleeps and then expects a reply will fail.
+    """
+    import selectors
+
+    clock, sleep = time.monotonic, time.sleep
+
+    def late(real_select):
+        def select(self, timeout=None):
+            due = self.__dict__.setdefault("_shakedown_due", {})  # file descriptor -> when to hand it over
+            end = float("inf") if timeout is None else clock() + max(timeout, 0)
+            while True:
+                left = end - clock()
+                events = real_select(self, 0 if due else None if timeout is None else max(left, 0))
+                now = clock()
+                ready = []
+                for key, mask in events:
+                    if key.fd not in due and self.__dict__.setdefault("_shakedown_left", LATE_EVENTS):
+                        self._shakedown_left -= 1
+                        due[key.fd] = now + delay
+                    if due.get(key.fd, 0) <= now:
+                        due.pop(key.fd, None)
+                        ready.append((key, mask))
+                waiting = {key.fd for key, _ in events}
+                for fd in [fd for fd in due if fd not in waiting]:
+                    del due[fd]  # closed, or read by someone else
+                if ready or now >= end or not due:
+                    return ready
+                sleep(max(min(0.01, end - now), 0))
+        return select
+
+    for cls in {c for c in vars(selectors).values() if isinstance(c, type) and "select" in vars(c)}:
+        if cls is not selectors.BaseSelector:
+            cls.select = late(cls.select)
+
+    if sys.platform != "win32":
+        return
+    import _overlapped
+
+    real_status, held, left = _overlapped.GetQueuedCompletionStatus, [], [LATE_EVENTS]
+
+    def status(port, milliseconds):
+        end = float("inf") if milliseconds == _overlapped.INFINITE else clock() + milliseconds / 1000
+        while True:
+            now = clock()
+            mine = [h for h in held if h[1] == port]
+            if mine and mine[0][0] <= now:
+                held.remove(mine[0])
+                return mine[0][2]
+            until = min(end, mine[0][0] if mine else end) - now
+            found = real_status(port, _overlapped.INFINITE if until == float("inf") else max(0, round(until * 1000)))
+            if found is None:
+                if clock() >= end:
+                    return None
+            elif left[0]:
+                left[0] -= 1
+                held.append((clock() + delay, port, found))
+            else:
+                return found
+
+    _overlapped.GetQueuedCompletionStatus = status
+
+
 PAUSES_PER_FUNCTION = 3  # enough to meet a race, without slowing a hot loop to a crawl
 _LIBRARY = tuple({os.path.normcase(os.path.realpath(p)) + os.sep for p in (
     os.path.dirname(os.__file__), os.path.dirname(os.path.abspath(__file__)))})
@@ -244,6 +313,8 @@ def pytest_configure(config):
         _patch_network(CFG["network"])
     if CFG.get("thread_delay"):
         _patch_threads(float(CFG["thread_delay"]))
+    if CFG.get("io_delay"):
+        _patch_io(float(CFG["io_delay"]))
 
 
 @pytest.hookimpl(trylast=True)

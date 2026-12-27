@@ -1,0 +1,35 @@
+diff --git a/tests/roots/test-linkcheck-case-check/conf.py b/tests/roots/test-linkcheck-case-check/conf.py
+index 0c31912..71319b6 100644
+--- a/tests/roots/test-linkcheck-case-check/conf.py
++++ b/tests/roots/test-linkcheck-case-check/conf.py
+@@ -1 +1 @@
+-linkcheck_timeout = 0.25
++# Empty config for linkcheck case sensitivity tests
+diff --git a/tests/utils.py b/tests/utils.py
+index fc45b2d..d7e3ad2 100644
+--- a/tests/utils.py
++++ b/tests/utils.py
+@@ -14,6 +14,7 @@
+ from ssl import PROTOCOL_TLS_SERVER, SSLContext
+ from threading import Thread
+ from typing import TYPE_CHECKING
++from unittest import mock
+ from urllib.parse import urlparse
+ 
+ from docutils import nodes
+@@ -84,8 +85,13 @@ def http_server(
+     server_port = server_thread.server.server_port
+     assert port in {0, server_port}
+     try:
+-        socket.create_connection(('localhost', server_port), timeout=0.5).close()
+-        yield server_thread.server  # Connection has been confirmed possible; proceed.
++        socket.create_connection(('127.0.0.1', server_port), timeout=0.5).close()
++        # Connection has been confirmed possible; proceed.
++        #
++        # The server only listens on IPv4, but 'localhost' can resolve to '::1' first.
++        # On Windows, every connection then takes two seconds longer.
++        with mock.patch('urllib3.util.connection.HAS_IPV6', False):
++            yield server_thread.server
+     finally:
+         server_thread.terminate()
+ 

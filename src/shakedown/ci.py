@@ -1,152 +1,302 @@
-"""Finds proven flakes in GitHub Actions history.
+"""Finds flaky tests in GitHub Actions history.
 
-The signal: a job that failed and then passed when re-run on the same commit.
-The code did not change, so whatever failed in between is flaky.
+Three things show that a test is flaky and not just broken:
+
+- its job failed, and passed when it was run again on the same commit;
+- pytest itself ran it again in the same job, and it passed (pytest-rerunfailures);
+- it failed on unrelated branches, while the same job passed in runs in between.
+
+The first two are proof. The third is strong evidence, for the many projects that never press "re-run".
 """
 from __future__ import annotations
 
 import json
 import re
+import statistics
 import subprocess
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from threading import Lock
+from urllib.parse import quote
 
+from .logs import parse_log
 from .runner import ShakedownError
 
-_STAMP = re.compile(r"^\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z ?")
-_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_SUMMARY = re.compile(r"^(?:FAILED|ERROR) (\S+\.py::.+?)(?: - (.*))?$")
-_VERBOSE = re.compile(r"^(\S+\.py::.+?) (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b.*\[ *\d+%\]$")
-_XDIST = re.compile(r"^\[(gw\d+)\] \[ *\d+%\] (PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS) (\S+\.py::.+?)\s*$")
-_SEED = re.compile(r"Using --randomly-seed=(\d+)")
-_PLATFORM = re.compile(r"^platform (\S+) -- Python (\S+?),")
-_SESSION = re.compile(r"^=+ test session starts")
-_SECTION = re.compile(r"^=+ (.+?) =+$")
-_HEADER = re.compile(r"^_+ (?:ERROR at (?:setup|teardown) of )?(\S.*?) _+$")
-_ERROR_TYPE = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)(?:[:(]|$)")
-
-
-def error_type(message):
-    """'ValueError: x' -> 'ValueError'; 'assert 1 == 2' -> 'AssertionError'."""
-    if not message:
-        return None
-    if message.startswith("assert "):
-        return "AssertionError"
-    match = _ERROR_TYPE.match(message)
-    return match.group(1).rsplit(".", 1)[-1] if match else None
-
-
-TRACEBACK_LINES = 80
 CROWD = 10  # more failures than this in one job usually means the machine was broken
+FEW = 3  # a change that breaks something usually fails more jobs of a run than this
+MIN_SECONDS = 90  # workflows that finish sooner label, lint or triage
+WORKERS = 6  # downloads at the same time
+SHOWN = 25  # tests of each kind to print, and to check for a later fix
+LOG_SECONDS, LIST_SECONDS = 180, 25  # time limits for one download
+LOGS_KEPT = timedelta(days=90)  # GitHub deletes older ones, unless a project chose otherwise
+
+RERUN, RETRY, BRANCHES = "passed on re-run", "passed on pytest's retry", "failed on unrelated branches"
 
 
-def _traceback(nodeid, blocks):
-    """The block pytest printed for this test: headed by its name, without the file."""
-    file, _, name = nodeid.partition("::")
-    found = [lines for header, lines in blocks if header == name.replace("::", ".")]
-    # Tests in different files can share a name; the right one mentions its file.
-    base = file.rsplit("/", 1)[-1]
-    found.sort(key=lambda lines: not any(base in line for line in lines))
-    return "\n".join(found[0][-TRACEBACK_LINES:]).strip("\n") if found else None
-
-
-def parse_log(text):
-    """Extract every failed test from one job log, with the conditions it ran under."""
-    failures, order, seen_at = {}, [], {}
-    platform = python = seed = None
-    blocks, block = [], None
-    for raw in text.splitlines():
-        stamp = _STAMP.match(raw)
-        when = stamp.group(1) + "+00:00" if stamp else None
-        line = _ANSI.sub("", raw[stamp.end():] if stamp else raw).rstrip()
-        if match := _HEADER.match(line):
-            block = []
-            blocks.append((match.group(1), block))
-            continue
-        if _SECTION.match(line):
-            block = None
-        elif block is not None:
-            block.append(line)
-        if _SESSION.match(line):
-            blocks = []
-            order, seen_at, platform, python, seed = [], {}, None, None, None
-        elif match := _PLATFORM.match(line):
-            platform, python = match.groups()
-        elif match := _SEED.search(line):
-            seed = int(match.group(1))
-        elif match := _XDIST.match(line):
-            order.append((match.group(1), match.group(3)))
-            seen_at[match.group(3)] = when
-        elif match := _VERBOSE.match(line):
-            order.append((None, match.group(1)))
-            seen_at[match.group(1)] = when
-        elif match := _SUMMARY.match(line):
-            nodeid, message = match.groups()
-            worker = next((w for w, n in order if n == nodeid), None)
-            mine = [n for w, n in order if w == worker]
-            failures[nodeid] = {
-                "test": nodeid, "message": message, "error_type": error_type(message),
-                "failed_at": seen_at.get(nodeid) or when, "platform": platform, "python": python,
-                "randomly_seed": seed,
-                "ran_before": mine[:mine.index(nodeid)] if nodeid in mine else [],
-                "traceback": _traceback(nodeid, blocks),
-            }
-    for failure in failures.values():
-        failure["failed_together"] = len(failures)
-    return list(failures.values())
+class LimitReached(ShakedownError):
+    """GitHub answers 5000 requests an hour. Going on without its answers would give a wrong result."""
 
 
 def _gh(path):
-    try:
-        done = subprocess.run(["gh", "api", path], capture_output=True)
-    except FileNotFoundError as exc:
-        raise ShakedownError("the GitHub CLI is needed for scanning: https://cli.github.com") from exc
+    # A log is large. Anything else that takes long is stuck, and usually works the second time.
+    limits = [LOG_SECONDS] if path.endswith("/logs") else [LIST_SECONDS, 2 * LIST_SECONDS]
+    for limit in limits:
+        try:
+            done = subprocess.run(["gh", "api", path], capture_output=True, timeout=limit)
+            break
+        except FileNotFoundError as exc:
+            raise ShakedownError("the GitHub CLI is needed for scanning: https://cli.github.com") from exc
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        raise ShakedownError(f"GitHub did not finish sending {path} in {limits[-1]} seconds")
     if done.returncode:
-        raise ShakedownError(f"GitHub: {done.stderr.decode('utf-8', 'replace').strip()}")
+        said = done.stderr.decode("utf-8", "replace").strip()
+        if "rate limit" in said.lower():
+            raise LimitReached("GitHub's limit of requests per hour is reached. Try again in an hour")
+        raise ShakedownError(f"GitHub: {said}")
     return done.stdout.decode("utf-8", "replace")
 
 
-def scan(repo, pages=3, max_jobs=40, fetch=_gh, log=lambda message: None):
-    """Return flaky tests of `repo`, most frequent first."""
+def scan(repo, pages=1, max_jobs=40, fetch=_gh, log=lambda message: None):
+    """Return flaky tests of `repo`: proven ones first, then most frequent first."""
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise ShakedownError(f"expected OWNER/REPO, got {repo!r}")
-    rerun = []
-    for page in range(1, pages + 1):
-        runs = json.loads(fetch(
-            f"repos/{repo}/actions/runs?status=success&per_page=100&page={page}"))["workflow_runs"]
-        rerun += [r for r in runs if r["run_attempt"] > 1]
-        if len(runs) < 100:
-            break
-    log(f"{len(rerun)} runs passed only after a re-run")
+    with ThreadPoolExecutor(WORKERS) as pool:
+        return _Scan(repo, pages, max_jobs, fetch, log, pool).result()
 
-    found, jobs_read, unreadable = {}, 0, 0
-    for run in rerun:
-        for attempt in range(1, run["run_attempt"]):
-            if jobs_read >= max_jobs:
-                break
-            try:
-                jobs = json.loads(fetch(
-                    f"repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100"))
-            except ShakedownError:
-                unreadable += 1
-                continue
-            for job in jobs["jobs"]:
-                if job["conclusion"] != "failure" or jobs_read >= max_jobs:
+
+def _time(stamp):
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+def _seconds(run):
+    return (_time(run["updated_at"]) - _time(run["run_started_at"])).total_seconds()
+
+
+def _branch(run):
+    return f"{(run.get('head_repository') or {}).get('full_name')}:{run['head_branch']}"
+
+
+class _Scan:
+    def __init__(self, repo, pages, max_jobs, fetch, log, pool):
+        self.repo, self.pages, self.max_jobs = repo, pages, max_jobs
+        self.fetch, self.log, self.pool = fetch, log, pool
+        self.jobs_read = self.unreadable = 0
+        self.no_tests = Counter()  # kinds of job whose logs held no test results
+        self.retrying = set()  # kinds of job where pytest runs failed tests again
+        self.found = {}
+        self.known, self.turn = {}, {}  # answers that several tests need
+
+    def result(self):
+        good, bad = self.history()
+        rerun = [r for r in good + bad if r["run_attempt"] > 1]
+        self.log(f"{len(good)} passed and {len(bad)} failed test runs, {len(rerun)} of them run more than once")
+        self.read(self.fixed_by_rerun(rerun), RERUN)
+        self.read(self.lonely_failures(bad), BRANCHES)
+        if self.retrying:
+            self.read(self.retried(good), RETRY)
+        tests = [t for t in self.pool.map(self.judge, self.found) if t]
+        tests.sort(key=lambda t: (t["crowd"], t["evidence"] == BRANCHES, -t["count"]))
+        shown = [t for likely in (False, True) for t in
+                 [t for t in tests if not t["crowd"] and (t["evidence"] == BRANCHES) == likely][:SHOWN]]
+        if shown:
+            self.files = self.python_files()
+        changes = dict(zip((t["test"] for t in shown), self.pool.map(self.changed_since, shown)))
+        for test in tests:
+            test["changed_since"] = changes.get(test["test"])
+        return {"schema": 2, "repo": self.repo, "runs": len(good) + len(bad), "reruns": len(rerun),
+                "jobs_read": self.jobs_read, "unreadable": self.unreadable, "tests": tests}
+
+    # -- downloading ---------------------------------------------------------
+    def get(self, path):
+        return json.loads(self.fetch(f"repos/{self.repo}/actions/{path}"))
+
+    def ask(self, path):
+        """The answer, or None if GitHub does not have it (any more)."""
+        try:
+            return self.fetch(f"repos/{self.repo}/{path}")
+        except LimitReached:
+            raise
+        except ShakedownError:
+            return None
+
+    def once(self, function, *arguments):
+        """function(*arguments), asked only once even when several threads want it."""
+        key = (function.__name__, *arguments)
+        with self.turn.setdefault(key, Lock()):
+            if key not in self.known:
+                self.known[key] = function(*arguments)
+            return self.known[key]
+
+    def each(self, function, items):
+        """Like map(), a few at a time, and only as many as the caller goes on to use."""
+        size = 2 * WORKERS
+        for i in range(0, len(items), size):
+            yield from self.pool.map(function, items[i:i + size])
+
+    def runs(self, request):
+        workflow, status, page = request
+        return self.get(f"workflows/{workflow}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
+
+    def jobs(self, path):
+        found, page = [], 1
+        while text := self.ask(f"actions/runs/{path}jobs?per_page=100&page={page}"):
+            answer = json.loads(text)
+            found += answer["jobs"]
+            if len(found) >= answer["total_count"] or not answer["jobs"]:
+                return found
+            page += 1
+        return None
+
+    def history(self):
+        """Newest runs of each workflow that takes long enough to be running tests."""
+        flows = [w["id"] for w in self.get("workflows?per_page=100")["workflows"]
+                 if w["state"] == "active" and not w["path"].startswith("dynamic/")]
+        slow, good = [], []
+        for flow, runs in zip(flows, self.each(self.runs, [(f, "success", 1) for f in flows])):
+            if runs and statistics.median(map(_seconds, runs)) >= MIN_SECONDS:
+                slow.append(flow)
+                good += runs
+        more = [(f, "success", p) for f in slow for p in range(2, self.pages + 1)]
+        good += [r for runs in self.each(self.runs, more) for r in runs]
+        failed = [(f, "failure", p) for f in slow for p in range(1, self.pages + 1)]
+        bad = [r for runs in self.each(self.runs, failed) for r in runs]
+        oldest = datetime.now(timezone.utc) - LOGS_KEPT
+        return [sorted((r for r in runs if _time(r["created_at"]) > oldest),
+                       key=lambda r: r["created_at"], reverse=True) for runs in (good, bad)]
+
+    # -- choosing which logs to read -------------------------------------------
+    def fixed_by_rerun(self, runs):
+        """Jobs that failed in one attempt and passed in a later one."""
+        def attempts(run):
+            # When the run passed in the end, so did every job in its last attempt.
+            last = run["run_attempt"] - (run["conclusion"] == "success")
+            return [self.jobs(f"{run['id']}/attempts/{n}/") for n in range(1, last + 1)]
+
+        for run, tries in zip(runs, self.each(attempts, runs)):
+            self.unreadable += tries.count(None)
+            tries = [t or [] for t in tries]
+            for n, jobs in enumerate(tries):
+                later = {j["name"] for t in tries[n + 1:] for j in t if j["conclusion"] == "success"}
+                for job in jobs:
+                    if job["conclusion"] == "failure" and (run["conclusion"] == "success" or job["name"] in later):
+                        yield run, job
+
+    def lonely_failures(self, runs):
+        """Failed jobs of runs where nearly everything else passed: the newest such run of each branch."""
+        newest = {}
+        for run in runs:
+            newest.setdefault((run["workflow_id"], _branch(run)), run)
+        runs = list(newest.values())[:2 * self.max_jobs]
+        for run, jobs in zip(runs, self.each(lambda run: self.jobs(f"{run['id']}/"), runs)):
+            failed = [j for j in jobs or () if j["conclusion"] == "failure"]
+            if len(failed) <= FEW:
+                yield from ((run, job) for job in failed)
+
+    def retried(self, runs):
+        """Jobs that passed, of a kind that is known to run failed tests again."""
+        runs = runs[:self.max_jobs]
+        for run, jobs in zip(runs, self.each(lambda run: self.jobs(f"{run['id']}/"), runs)):
+            yield from ((run, job) for job in jobs or ()
+                        if job["conclusion"] == "success" and self.kind(run, job) in self.retrying)
+
+    @staticmethod
+    def kind(run, job):
+        """The job without version numbers: 'test (3.12, linux)' and 'test (3.13, linux)' are one kind."""
+        return run["workflow_id"], re.sub(r"[\d.]+", "", job["name"])
+
+    # -- reading them ----------------------------------------------------------
+    def read(self, jobs, evidence):
+        left, jobs = self.max_jobs, iter(jobs)
+        most = self.jobs_read + 2 * self.max_jobs
+        while left > 0 and self.jobs_read < most:
+            queue = []
+            for run, job in jobs:
+                if self.no_tests[self.kind(run, job)] < 2:
+                    queue.append((run, job))
+                if len(queue) == min(left, WORKERS):
+                    break
+            if not queue:
+                return
+            for (run, job), text in zip(queue, self.pool.map(self.text, [job for _, job in queue])):
+                self.jobs_read += 1
+                if text is None:
+                    self.unreadable += 1
                     continue
-                jobs_read += 1
-                try:
-                    text = fetch(f"repos/{repo}/actions/jobs/{job['id']}/logs")
-                except ShakedownError:  # logs expire after 90 days by default
-                    unreadable += 1
-                    continue
-                failures = parse_log(text)
-                log(f"  {job['name']}: {len(failures)} failed test(s)")
-                for failure in failures:
-                    failure.update(commit=run["head_sha"], url=job["html_url"], job=job["name"])
-                    found.setdefault(failure["test"], []).append(failure)
-    tests = []
-    for test, failures in found.items():
-        failures.sort(key=lambda f: f["failed_together"])
-        tests.append({"test": test, "count": len({(f["commit"], f["job"]) for f in failures}),
-                      "crowd": failures[0]["failed_together"] > CROWD, "failures": failures})
-    tests.sort(key=lambda t: (t["crowd"], -t["count"]))
-    return {"schema": 1, "repo": repo, "reruns": len(rerun), "jobs_read": jobs_read,
-            "unreadable": unreadable, "tests": tests}
+                left -= self.keep(run, job, text, evidence)
+
+    def text(self, job):
+        return self.ask(f"actions/jobs/{job['id']}/logs")
+
+    def keep(self, run, job, text, evidence):
+        """Record this log's failures. Returns whether it was the log of a test run."""
+        failures = parse_log(text)
+        if evidence != RETRY:
+            self.log(f"  {job['name']}: {sum(not f['retried'] for f in failures)} failed test(s)")
+        useful = bool(failures) or "test session starts" in text
+        if not useful:
+            self.no_tests[self.kind(run, job)] += 1
+        if re.search(r"plugins: .*\brerunfailures-", text):
+            self.retrying.add(self.kind(run, job))
+        for failure in failures:
+            failure.update(commit=run["head_sha"], branch=_branch(run), workflow=run["workflow_id"],
+                           ran_at=run["created_at"], url=job["html_url"], job=job["name"],
+                           evidence=RETRY if failure.pop("retried") else evidence)
+            if evidence != RETRY or failure["evidence"] == RETRY:
+                self.found.setdefault(failure["test"], []).append(failure)
+        return useful
+
+    # -- judging ---------------------------------------------------------------
+    def judge(self, test):
+        failures = sorted(self.found[test], key=lambda f: f["failed_together"])
+        proven = [f for f in failures if f["evidence"] != BRANCHES]
+        if not proven and not self.comes_and_goes(failures):
+            return None
+        failures = proven + [f for f in failures if f not in proven]
+        return {"test": test, "count": len({(f["commit"], f["job"]) for f in failures}),
+                "branches": len({f["branch"] for f in failures}), "evidence": failures[0]["evidence"],
+                "last_failed": max(f["ran_at"] for f in failures)[:10],
+                "crowd": failures[0]["failed_together"] > CROWD, "failures": failures}
+
+    def comes_and_goes(self, failures):
+        """Did it fail on several branches, while the same job passed in a run in between?"""
+        if len({f["branch"] for f in failures}) < 2:
+            return False
+        times = sorted(f["ran_at"] for f in failures)
+        jobs = {}
+        for failure in failures:
+            jobs.setdefault(failure["workflow"], set()).add(failure["job"])
+        return any(names & self.once(self.passed_between, flow, times[0], times[-1])
+                   for flow, names in jobs.items())
+
+    def passed_between(self, flow, first, last):
+        """Names of jobs that passed. A run can pass although an optional job in it always fails."""
+        runs = self.get(f"workflows/{flow}/runs?status=success&per_page=3&created={first}..{last}")["workflow_runs"]
+        return {job["name"] for run in runs for job in self.jobs(f"{run['id']}/") or ()
+                if job["conclusion"] == "success"}
+
+    # -- is it fixed already? --------------------------------------------------
+    def python_files(self):
+        tree = self.ask("git/trees/HEAD?recursive=1")
+        return {f["path"] for f in json.loads(tree)["tree"] if f["path"].endswith(".py")} if tree else set()
+
+    def changed_since(self, test):
+        """The newest commit after its last failure that touched the test's file or a conftest.py above it."""
+        file = re.sub(r"^(\.\./)+", "", test["test"].partition("::")[0])
+        if file not in self.files:  # pytest may have been started in a folder further down
+            longer = [path for path in self.files if path.endswith("/" + file)]
+            file = longer[0] if len(longer) == 1 else file
+        folders = file.split("/")[:-1]
+        shared = ["/".join([*folders[:n], "conftest.py"]) for n in range(len(folders), -1, -1)]
+        last = max(f["ran_at"] for f in test["failures"])
+        for path in [file, *(s for s in shared if s in self.files)]:
+            commit = self.once(self.newest_commit, path)
+            if commit and commit["commit"]["committer"]["date"] > last:
+                return {"commit": commit["sha"][:9], "title": commit["commit"]["message"].splitlines()[0], "file": path}
+        return None
+
+    def newest_commit(self, path):
+        commits = json.loads(self.ask(f"commits?path={quote(path)}&per_page=1") or "[]")
+        return commits[0] if commits else None

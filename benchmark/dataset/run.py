@@ -28,8 +28,8 @@ IMAGE = "shakedown-dataset"
 # The study's category -> the axes that would be a correct answer.
 CORRECT = {
     "order": {"order"}, "network": {"network"}, "random": {"rng"}, "time": {"clock", "tz"},
-    "unordered collection": {"hash"}, "concurrency": {"threads", "copies", "pauses"},
-    "async wait": {"threads", "copies", "pauses"}, "IO": {"copies"},
+    "unordered collection": {"hash"}, "concurrency": {"threads", "io", "copies", "pauses"},
+    "async wait": {"threads", "io", "copies", "pauses"}, "IO": {"copies"},
     "resource leak": set(), "Test Case Timeout": set(),
 }
 

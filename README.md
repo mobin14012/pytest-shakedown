@@ -6,7 +6,7 @@ A test in [Hypothesis](https://github.com/HypothesisWorks/hypothesis) failed CI 
 fails about once in 650 runs. Shakedown found it, and a command that makes it fail every time:
 
 ```console
-$ shakedown scan HypothesisWorks/hypothesis        # tests that failed, then passed on the same commit
+$ shakedown scan HypothesisWorks/hypothesis        # finds flaky tests in the CI history
 $ shakedown diagnose --cases shakedown-cases.json
 
 CAUSE: Unseeded randomness
@@ -38,9 +38,14 @@ shakedown demo          # about a minute; also: demo hash | rng | clock | thread
 
 ## How it works
 
-1. **Scan.** A job that failed and then passed when re-run on the same commit is proof of a flake. Shakedown
-   reads those logs for the failed test, its error, the time, the random seed and the tests that ran before it
-   (on the same pytest-xdist worker, if there were several). Order needs a log made with `pytest -v`.
+1. **Scan.** Shakedown looks for three signs in the CI history:
+   - a job failed, and passed when it was re-run on the same commit (proof)
+   - pytest itself ran the test again, and it passed (proof)
+   - a test failed on unrelated branches, while the same job passed in between (probably flaky)
+
+   It reads those logs for the failed test, its error, the time, the random seed and the tests that ran before it
+   (on the same pytest-xdist worker, if there were several). Order needs a log made with `pytest -v`. It also
+   says when the test's file or a `conftest.py` was changed after the last failure, because then it may be fixed.
 2. **Screen.** It runs the test in fresh processes, changing one thing at a time. The CI failure's own order,
    seed and clock are tried first.
 3. **Confirm.** The most suspicious setting and its opposite each get 10 new runs. A cause is reported only if
@@ -58,9 +63,16 @@ shakedown demo          # about a minute; also: demo hash | rng | clock | thread
 | `tz` | the local timezone |
 | `network` | non-local connections blocked, or delayed |
 | `threads` | new threads start late |
+| `io` | data from sockets and pipes is handed over 0.3 s late |
 | `copies` | several copies run at once |
 | `pauses` | a 0.2 s pause at the start of one of the project's own functions, to find where a race is |
 | `load` | every CPU core kept busy |
+
+## Reporting a flaky test
+
+`shakedown diagnose TEST --issue report.md` writes the text for a bug report: the condition, the failure counts,
+the error, the CI job, and a command to reproduce it. Where possible that is a plain `pytest` command, so the
+maintainers don't have to install Shakedown.
 
 ## Explanations in plain English (optional)
 
@@ -103,14 +115,16 @@ gone. That leaves 80:
 These numbers are for commit `9d2d43a`, which was fixed before the first of the 140 results came in; bugs were
 only fixed using 60 other tests from the dataset. The results then exposed one more flaw, an unfair comparison
 in the `copies` check behind at least one of the wrong answers. It has been corrected since, and the numbers above
-have not been updated for it. The `pauses` axis is also newer than these numbers. The time limit was 5 minutes per test, and the `load` axis was off.
+have not been updated for it. The `pauses` and `io` axes are also newer than these numbers. The time limit was 5 minutes per test, and the `load` axis was off.
 [Every result](benchmark/dataset/results.csv) ·
 [how it was run](benchmark/dataset/run.py)
 
-A second, smaller benchmark (`benchmark/run.py`) has 20 made-up tests, and serves as a regression check.
+A second, smaller benchmark (`benchmark/run.py`) has 22 made-up tests, and serves as a regression check.
 
 In the [field study](field-study/README.md), scanning the CI history of 171 well-known projects found 242 flaky
-tests in 46 of them. So far that has led to
+tests in 46 of them. Version 0.3 also compares branches. On 36 large projects,
+such as pandas, scikit-learn and Sphinx, it found 142 flaky tests in 27. In five cases checked so far
+(scikit-learn, Streamlit, CrewAI, MLflow, Reflex), the project fixed the same test in the same weeks. So far the study has led to
 [a fix merged into Hypothesis](https://github.com/HypothesisWorks/hypothesis/pull/5071). Awaiting a reply:
 [a fix for Luigi](https://github.com/spotify/luigi/pull/3536), and reports for
 [dramatiq](https://github.com/Bogdanp/dramatiq/issues/932) and
@@ -118,7 +132,8 @@ tests in 46 of them. So far that has led to
 
 ## Limits
 
-- Not controlled: asyncio scheduling, and differences in OS or dependency versions between CI and your
+- "Probably flaky" can be wrong: a test that was broken for a few days on the main branch, and fixed, looks the same.
+- Not controlled: the order in which asyncio runs its tasks, and differences in OS or dependency versions between CI and your
   machine. `pauses` finds races only between two calls to the project's own Python functions.
 - A pytest-randomly seed from CI is reused as a plain seed; its exact shuffle is not recreated.
 - The CI comparison looks at the error type only, so two different `AssertionError`s count as a match.
