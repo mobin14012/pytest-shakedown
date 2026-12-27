@@ -41,7 +41,7 @@ shakedown demo          # about a minute; also: demo hash | rng | clock | thread
 1. **Scan.** Shakedown looks for three signs in the CI history:
    - a job failed, and passed when it was re-run on the same commit (proof)
    - pytest itself ran the test again, and it passed (proof)
-   - a test failed on unrelated branches, while the same job passed in between (probably flaky)
+   - a test failed on unrelated branches, while the same job passed in between most failures (probably flaky)
 
    It reads those logs for the failed test, its error, the time, the random seed and the tests that ran before it
    (on the same pytest-xdist worker, if there were several). Order needs a log made with `pytest -v`. It also
@@ -115,15 +115,15 @@ gone. That leaves 80:
 These numbers are for commit `9d2d43a`, which was fixed before the first of the 140 results came in; bugs were
 only fixed using 60 other tests from the dataset. The results then exposed one more flaw, an unfair comparison
 in the `copies` check behind at least one of the wrong answers. It has been corrected since, and the numbers above
-have not been updated for it. The `pauses` and `io` axes are also newer than these numbers. The time limit was 5 minutes per test, and the `load` axis was off.
+have not been updated for it. The `pauses` and `io` axes are also newer than these numbers. `io` alone, on 60 other tests of the study, gave no false alarm in the 31 that could be judged. The time limit was 5 minutes per test, and the `load` axis was off.
 [Every result](benchmark/dataset/results.csv) ·
 [how it was run](benchmark/dataset/run.py)
 
 A second, smaller benchmark (`benchmark/run.py`) has 22 made-up tests, and serves as a regression check.
 
 In the [field study](field-study/README.md), scanning the CI history of 171 well-known projects found 242 flaky
-tests in 46 of them. Version 0.3 also compares branches. On 36 large projects,
-such as pandas, scikit-learn and Sphinx, it found 142 flaky tests in 27. In five cases checked so far
+tests in 46 of them. Version 0.3 also compares branches. On 42 large projects,
+such as pandas, scikit-learn and Sphinx, it found 153 flaky tests in 30. In five cases checked so far
 (scikit-learn, Streamlit, CrewAI, MLflow, Reflex), the project fixed the same test in the same weeks. So far the study has led to
 [a fix merged into Hypothesis](https://github.com/HypothesisWorks/hypothesis/pull/5071). Awaiting a reply:
 [a fix for Luigi](https://github.com/spotify/luigi/pull/3536), and reports for
@@ -132,7 +132,7 @@ such as pandas, scikit-learn and Sphinx, it found 142 flaky tests in 27. In five
 
 ## Limits
 
-- "Probably flaky" can be wrong: a test that was broken for a few days on the main branch, and fixed, looks the same.
+- "Probably flaky" can be wrong: a test that breaks and gets repaired more than once looks the same.
 - Not controlled: the order in which asyncio runs its tasks, and differences in OS or dependency versions between CI and your
   machine. `pauses` finds races only between two calls to the project's own Python functions.
 - A pytest-randomly seed from CI is reused as a plain seed; its exact shuffle is not recreated.
