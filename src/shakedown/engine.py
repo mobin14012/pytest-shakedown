@@ -10,6 +10,7 @@ import random
 import time
 from dataclasses import asdict, dataclass, field, replace
 
+from .logs import error_type, same_error
 from .runner import Condition, Runner, NotReached
 from .stats import fisher_greater
 
@@ -85,7 +86,8 @@ class Cause:
     failing: Trial
     passing: Trial
     p_value: float
-    matches_ci: bool | None  # None: no CI failure to compare with
+    matches_ci: bool | None  # the error's type. None: no CI failure to compare with
+    same_message: bool | None = None  # and what it says
 
     @property
     def title(self):
@@ -127,7 +129,7 @@ class Diagnosis:
         return {
             "schema": 1, "test": self.nodeid, "project": self.project, "verdict": self.verdict,
             "causes": [{"axis": c.axis, "title": c.title, "p_value": c.p_value,
-                        "matches_ci": c.matches_ci, "failing": trial(c.failing),
+                        "matches_ci": c.matches_ci, "same_message": c.same_message, "failing": trial(c.failing),
                         "passing": trial(c.passing),
                         "reproduce": ["shakedown", "run", self.nodeid, *c.failing.condition.flags()]}
                        for c in self.causes],
@@ -199,12 +201,13 @@ class Doctor:
                 if cause:
                     self.causes.append(cause)
                     clean = cause.failing.rate == 1 and cause.passing.rate == 0
-                    if clean and cause.matches_ci is not False and not self.exhaustive:
+                    if clean and cause.matches_ci is not False and cause.same_message is not False \
+                            and not self.exhaustive:
                         break
         except OutOfBudget:
             out_of_budget = True
             self.log("time budget used up")
-        self.causes.sort(key=lambda c: (c.matches_ci is False, c.p_value))
+        self.causes.sort(key=lambda c: (c.matches_ci is False, c.same_message is False, c.p_value))
         return Diagnosis(self.nodeid, str(self.runner.project), self.trials, self.causes,
                          self.skipped, self.runner.runs, time.monotonic() - self.started,
                          out_of_budget, self.ci)
@@ -229,12 +232,22 @@ class Doctor:
         p = fisher_greater(failing.fails, failing.n, passing.fails, passing.n)
         if p > ALPHA / len(AXES):  # Bonferroni: one test per axis
             return None
-        return Cause(axis, failing, passing, p, self.same_as_ci(failing))
+        return Cause(axis, failing, passing, p, *self.compare(failing))
+
+    def compare(self, trial):
+        """(same type, same message) as the CI failure, in at least one of these runs."""
+        ci = self.ci or {}
+        found = set()
+        for o in trial.outcomes:
+            if o.failed:
+                kind = "Timeout" if error_type(o.message) == "Timeout" else o.type
+                found.add(same_error(ci.get("error_type"), ci.get("message"), kind, o.message))
+        if found <= {None}:
+            return None, None
+        return bool(found & {"same", "type"}), "same" in found
 
     def same_as_ci(self, trial):
-        if not self.ci or not self.ci.get("error_type"):
-            return None
-        return any(o.failed and o.type == self.ci["error_type"] for o in trial.outcomes)
+        return self.compare(trial)[0]
 
     def by_rate(self, axis, conditions):
         """Axes where the same setting can pass or fail: compare failure rates."""

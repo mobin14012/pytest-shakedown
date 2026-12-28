@@ -1,4 +1,4 @@
-"""Command line: scan, diagnose, run, login, demo."""
+"""Command line: scan, check, diagnose, run, login, demo."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import tempfile
 import webbrowser
 from pathlib import Path
 
-from . import __version__, ci, explain, report
+from . import __version__, check, ci, explain, report
 from .engine import AXES, Doctor
 from .runner import Condition, Runner, ShakedownError
 
@@ -44,6 +44,10 @@ def build_parser():
     p.add_argument("--pages", type=_positive, default=1, help="pages of 100 runs to search in each test workflow (default 1)")
     p.add_argument("--max-jobs", type=_positive, default=40, help="most logs of test jobs to read for each kind of evidence (default 40)")
     p.add_argument("-o", "--output", default="shakedown-cases.json")
+
+    p = sub.add_parser("check", help="find out whether the failures of a pull request are its own fault")
+    p.add_argument("pull", metavar="OWNER/REPO#NUMBER", help="a GitHub pull request; its address works too")
+    p.add_argument("--json", help="also write the result as JSON")
 
     def project_options(p):
         p.add_argument("--project", default=".", help="folder to run pytest in (default: here)")
@@ -121,6 +125,8 @@ def _scan(args):
         for t in tests[:ci.SHOWN]:
             print(f"{t['count']:>4}x  {t['test']}\n       last on {t['last_failed']}  "
                   f"{(t['failures'][0]['message'] or '')[:100]}")
+            if t["outside"]:
+                print("       a server on the internet was down or busy, so the project's code may be fine")
             if change := t["changed_since"]:
                 print(f"       maybe fixed: {change['file'].rsplit('/', 1)[-1]} changed in "
                       f"{change['commit']} {change['title'][:80]}")
@@ -129,6 +135,14 @@ def _scan(args):
     print(f"\nSaved to {args.output}. In a checkout of the project, run:"
           f"\n  shakedown diagnose --cases {args.output}")
     return 0
+
+
+def _check(args):
+    result = check.check(args.pull, log=_log)
+    if args.json:
+        Path(args.json).write_text(json.dumps(result, indent=1), encoding="utf-8")
+    print(report.pull_request(result))
+    return int(any(item["verdict"] in (check.ONLY_HERE, check.UNKNOWN) for job in result["jobs"] for item in job["tests"] or [job]))
 
 
 def _pick_case(path, test):
@@ -232,6 +246,8 @@ def main(argv=None):
     try:
         if args.cmd == "scan":
             return _scan(args)
+        if args.cmd == "check":
+            return _check(args)
         if args.cmd == "run":
             return _run(args)
         if args.cmd == "login":

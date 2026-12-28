@@ -4,7 +4,7 @@ Three things show that a test is flaky and not just broken:
 
 - its job failed, and passed when it was run again on the same commit;
 - pytest itself ran it again in the same job, and it passed (pytest-rerunfailures);
-- it failed on unrelated branches, while the same job passed in runs in between.
+- it failed on unrelated branches with the same error, while the same job passed in runs in between.
 
 The first two are proof. The third is strong evidence, for the many projects that never press "re-run".
 """
@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from threading import Lock
 from urllib.parse import quote
 
-from .logs import parse_log
+from .logs import outside, parse_log, same_error
 from .runner import ShakedownError
 
 CROWD = 10  # more failures than this in one job usually means the machine was broken
@@ -62,8 +62,6 @@ def _gh(path):
 
 def scan(repo, pages=1, max_jobs=40, fetch=_gh, log=lambda message: None):
     """Return flaky tests of `repo`: proven ones first, then most frequent first."""
-    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
-        raise ShakedownError(f"expected OWNER/REPO, got {repo!r}")
     with ThreadPoolExecutor(WORKERS) as pool:
         return _Scan(repo, pages, max_jobs, fetch, log, pool).result()
 
@@ -80,37 +78,23 @@ def _branch(run):
     return f"{(run.get('head_repository') or {}).get('full_name')}:{run['head_branch']}"
 
 
-class _Scan:
-    def __init__(self, repo, pages, max_jobs, fetch, log, pool):
-        self.repo, self.pages, self.max_jobs = repo, pages, max_jobs
-        self.fetch, self.log, self.pool = fetch, log, pool
-        self.jobs_read = self.unreadable = 0
-        self.no_tests = Counter()  # kinds of job whose logs held no test results
-        self.retrying = set()  # kinds of job where pytest runs failed tests again
-        self.found = {}
-        self.known, self.turn = {}, {}  # answers that several tests need
+def _most_alike(failures):
+    """The failures with the error that was seen on the most branches. A test that fails for a different reason
+    on every branch, such as one that checks the code's style, is not flaky."""
+    alike = [[f for f in failures if same_error(one["error_type"], one["message"], f["error_type"], f["message"])
+              in ("same", None)] for one in failures]
+    return max(alike, key=lambda group: len({f["branch"] for f in group}))
 
-    def result(self):
-        good, bad = self.history()
-        rerun = [r for r in good + bad if r["run_attempt"] > 1]
-        self.log(f"{len(good)} passed and {len(bad)} failed test runs, {len(rerun)} of them run more than once")
-        self.read(self.fixed_by_rerun(rerun), RERUN)
-        self.read(self.lonely_failures(bad), BRANCHES)
-        if self.retrying:
-            self.read(self.retried(good), RETRY)
-        tests = [t for t in self.pool.map(self.judge, self.found) if t]
-        tests.sort(key=lambda t: (t["crowd"], t["evidence"] == BRANCHES, -t["count"]))
-        shown = [t for likely in (False, True) for t in
-                 [t for t in tests if not t["crowd"] and (t["evidence"] == BRANCHES) == likely][:SHOWN]]
-        if shown:
-            self.files = self.python_files()
-        changes = dict(zip((t["test"] for t in shown), self.pool.map(self.changed_since, shown)))
-        for test in tests:
-            test["changed_since"] = changes.get(test["test"])
-        return {"schema": 2, "repo": self.repo, "runs": len(good) + len(bad), "reruns": len(rerun),
-                "jobs_read": self.jobs_read, "unreadable": self.unreadable, "tests": tests}
 
-    # -- downloading ---------------------------------------------------------
+class Actions:
+    """Asks GitHub about the runs, jobs and logs of one repository."""
+
+    def __init__(self, repo, fetch, log, pool):
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            raise ShakedownError(f"expected OWNER/REPO, got {repo!r}")
+        self.repo, self.fetch, self.log, self.pool = repo, fetch, log, pool
+        self.known, self.turn = {}, {}  # answers that are needed several times
+
     def get(self, path):
         return json.loads(self.fetch(f"repos/{self.repo}/actions/{path}"))
 
@@ -137,10 +121,6 @@ class _Scan:
         for i in range(0, len(items), size):
             yield from self.pool.map(function, items[i:i + size])
 
-    def runs(self, request):
-        workflow, status, page = request
-        return self.get(f"workflows/{workflow}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
-
     def jobs(self, path):
         found, page = [], 1
         while text := self.ask(f"actions/runs/{path}jobs?per_page=100&page={page}"):
@@ -150,6 +130,44 @@ class _Scan:
                 return found
             page += 1
         return None
+
+    def text(self, job):
+        return self.ask(f"actions/jobs/{job['id']}/logs")
+
+
+class _Scan(Actions):
+    def __init__(self, repo, pages, max_jobs, fetch, log, pool):
+        super().__init__(repo, fetch, log, pool)
+        self.pages, self.max_jobs = pages, max_jobs
+        self.jobs_read = self.unreadable = 0
+        self.no_tests = Counter()  # kinds of job whose logs held no test results
+        self.retrying = set()  # kinds of job where pytest runs failed tests again
+        self.found = {}
+
+    def result(self):
+        good, bad = self.history()
+        rerun = [r for r in good + bad if r["run_attempt"] > 1]
+        self.log(f"{len(good)} passed and {len(bad)} failed test runs, {len(rerun)} of them run more than once")
+        self.read(self.fixed_by_rerun(rerun), RERUN)
+        self.read(self.lonely_failures(bad), BRANCHES)
+        if self.retrying:
+            self.read(self.retried(good), RETRY)
+        tests = [t for t in self.pool.map(self.judge, self.found) if t]
+        tests.sort(key=lambda t: (t["crowd"], t["evidence"] == BRANCHES, t["outside"], -t["count"]))
+        shown = [t for likely in (False, True) for t in
+                 [t for t in tests if not t["crowd"] and (t["evidence"] == BRANCHES) == likely][:SHOWN]]
+        if shown:
+            self.files = self.python_files()
+        changes = dict(zip((t["test"] for t in shown), self.pool.map(self.changed_since, shown)))
+        for test in tests:
+            test["changed_since"] = changes.get(test["test"])
+        return {"schema": 2, "repo": self.repo, "runs": len(good) + len(bad), "reruns": len(rerun),
+                "jobs_read": self.jobs_read, "unreadable": self.unreadable, "tests": tests}
+
+    # -- downloading ---------------------------------------------------------
+    def runs(self, request):
+        workflow, status, page = request
+        return self.get(f"workflows/{workflow}/runs?status={status}&per_page=100&page={page}")["workflow_runs"]
 
     def history(self):
         """Newest runs of each workflow that takes long enough to be running tests."""
@@ -228,9 +246,6 @@ class _Scan:
                     continue
                 left -= self.keep(run, job, text, evidence)
 
-    def text(self, job):
-        return self.ask(f"actions/jobs/{job['id']}/logs")
-
     def keep(self, run, job, text, evidence):
         """Record this log's failures. Returns whether it was the log of a test run."""
         failures = parse_log(text)
@@ -253,13 +268,16 @@ class _Scan:
     def judge(self, test):
         failures = sorted(self.found[test], key=lambda f: f["failed_together"])
         proven = [f for f in failures if f["evidence"] != BRANCHES]
-        if not proven and not self.comes_and_goes(failures):
-            return None
+        if not proven:
+            failures = _most_alike(failures)
+            if not self.comes_and_goes(failures):
+                return None
         failures = proven + [f for f in failures if f not in proven]
         return {"test": test, "count": len({(f["commit"], f["job"]) for f in failures}),
                 "branches": len({f["branch"] for f in failures}), "evidence": failures[0]["evidence"],
                 "last_failed": max(f["ran_at"] for f in failures)[:10],
-                "crowd": failures[0]["failed_together"] > CROWD, "failures": failures}
+                "crowd": failures[0]["failed_together"] > CROWD,
+                "outside": all(outside(f["message"]) for f in failures), "failures": failures}
 
     def comes_and_goes(self, failures):
         """Did it fail on several branches, while the same job passed in between most of the failures?
