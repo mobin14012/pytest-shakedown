@@ -39,6 +39,23 @@ This does not say how many of the "probably flaky" ones are wrong. At first the 
 between the failures. Then it also listed tests that were simply broken for some days, such as `test_hits` in networkx and
 several in Keras after a new version of PyTorch. Now the job must have passed in between most of the failures.
 
+## Third scan
+
+On 27 December, version 0.3 scanned another 42 well-known projects, such as SciPy, polars and several from Microsoft, and
+read 1,478 job logs:
+
+- 250 flaky tests in 29 projects, listed in [third-scan.csv](third-scan.csv)
+- 212 of them are proven, and 38 are probably flaky
+
+Version 0.4 is stricter: a test that failed on unrelated branches must have failed with the same error. 13 of the 81
+"probably flaky" tests in the second and third scan do not meet this. Some of the proven ones only failed because a server on
+the internet was down, for example SciPy's `test_ascent`. Version 0.4 ranks those last.
+
+Two more tests turned out to have a fix proposed by somebody else, independently of this scan: `test_metadata_is_cached` in
+Hugging Face Datasets ([9410](https://github.com/huggingface/datasets/pull/9410), 26 December) and
+`test_many_distinct_unknown_helpers_are_found_in_bounded_time` in Superset
+([48729](https://github.com/apache/superset/pull/48729), 26 December).
+
 ## Hypothesis: a flaky test, cause found and fixed
 
 `test_one_of_bundle_and_other_strategy_draws_from_either` failed CI six times between 27 November and
@@ -151,7 +168,7 @@ CPU load.
 
 ## Status
 
-As of 27 December 2026:
+As of 28 December 2026:
 
 - Hypothesis: [pull request 5071](https://github.com/HypothesisWorks/hypothesis/pull/5071), merged on 24 December 2026
 - dramatiq: [issue 932](https://github.com/Bogdanp/dramatiq/issues/932), awaiting a reply
@@ -159,6 +176,9 @@ As of 27 December 2026:
 - openai-python: [issue 4562](https://github.com/openai/openai-python/issues/4562); another user confirmed the cause and wrote a fix
 - Sphinx: [pull request 15032](https://github.com/sphinx-doc/sphinx/pull/15032), awaiting a reply
 - python-telegram-bot: [pull request 5481](https://github.com/python-telegram-bot/python-telegram-bot/pull/5481), awaiting a reply
+- debugpy: [pull request 2157](https://github.com/microsoft/debugpy/pull/2157), awaiting review
+- PyRIT: [pull request 5719](https://github.com/microsoft/PyRIT/pull/5719), awaiting review
+- browser-use: [pull request 6846](https://github.com/browser-use/browser-use/pull/6846), awaiting review
 - Prefect: [issue 24648](https://github.com/PrefectHQ/prefect/issues/24648), awaiting a reply
 - Celery: [discussion 11320](https://github.com/orgs/celery/discussions/11320), awaiting a reply
 - JupyterHub: known as [issue 4830](https://github.com/jupyterhub/jupyterhub/issues/4830); the cause has not been reported there yet
