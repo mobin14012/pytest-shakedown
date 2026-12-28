@@ -1,4 +1,6 @@
 """These start real pytest subprocesses."""
+import socket
+
 import pytest
 
 from shakedown.runner import Condition, Runner, ShakedownError, NotReached
@@ -72,7 +74,7 @@ def value(): return random.random()
 def test_fixture(value): assert value > 0.03
 def test_port():
     with socket.socket() as s:
-        s.bind(("127.0.0.1", 48714)); s.listen(); time.sleep(1.5)
+        s.bind(("127.0.0.1", FREE_PORT)); s.listen(); time.sleep(1.5)
 def test_hang(): time.sleep(60)
 def test_exit(): os._exit(3)
 @pytest.mark.skip
@@ -83,7 +85,11 @@ def test_skipped(): pass
 @pytest.fixture(scope="module")
 def runner(tmp_path_factory):
     folder = tmp_path_factory.mktemp("my project")  # a space, on purpose
-    (folder / "test_it.py").write_text(SUITE)
+    # Not a fixed number: then two runs of this suite at the same time would disturb each other.
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    (folder / "test_it.py").write_text(SUITE.replace("FREE_PORT", str(port)))
     return Runner(folder)
 
 
@@ -246,4 +252,5 @@ def test_ci_failure_is_replayed_end_to_end(tmp_path, capsys):
     assert code == 0
     assert cause["failing"]["condition"]["clock"] == "2025-03-01T04:00:01+00:00"
     assert cause["matches_ci"] is True
-    assert "Same error type as the CI failure" in capsys.readouterr().out
+    assert cause["same_message"] is True
+    assert "Same error as the CI failure" in capsys.readouterr().out

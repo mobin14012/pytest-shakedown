@@ -19,6 +19,7 @@ _HEADER = re.compile(r"^(?![_ ]+$)_+ (?:ERROR at (?:setup|teardown) of )?(\S.*?)
 _ERROR_TYPE = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)(?:[:(]|$)")
 _PLACE = re.compile(r"^(\S+\.py):\d+: ?((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*)?$")
 _SHORT_PLACE = re.compile(r"^(\S+\.py):\d+: in (\S+)$")  # pytest --tb=short
+_CHAINED = re.compile(r"^(?:E +)?(?:The above exception was the direct cause of|During handling of the above exception)")
 _LIBRARY = re.compile(r"site-packages|dist-packages|[\\/]lib[\\/]python\d|^<|(?:^|[\\/])\.(?:venv|tox|nox)[\\/]")
 # Without a summary, nothing but the runner's own words or the final count ends the last traceback.
 _AFTER = re.compile(r"^##\[|^\d+ (?:failed|passed|error|skipped).* in [\d.]+s\b")
@@ -187,14 +188,16 @@ def _named_by(header, lines):
     name, bracket, parameters = header.partition("[")
     if not re.fullmatch(r"(?:\w+\.)*test\w*", name):
         return None
+    # An error that led to another one is printed first, and starts where it was caught. Only the last starts at the test.
+    last = max((i for i, line in enumerate(lines) if _CHAINED.match(line)), default=-1)
     # A short traceback names the function of every place, so the test's own can be found.
     # Otherwise it is the first place outside of libraries: pytest starts at the test.
-    places = [(m.group(1), m.re is _SHORT_PLACE and m.group(2) == name.rsplit(".", 1)[-1])
-              for line in lines if (m := _SHORT_PLACE.match(line) or _PLACE.match(line))
+    places = [(m.group(1), m.re is _SHORT_PLACE and m.group(2) == name.rsplit(".", 1)[-1], i > last)
+              for i, line in enumerate(lines) if (m := _SHORT_PLACE.match(line) or _PLACE.match(line))
               and not _LIBRARY.search(m.group(1))]
     if not places:
         return None
-    file = max(places, key=lambda place: place[1])[0]
+    file = max(places, key=lambda place: place[1:])[0]
     return _same_everywhere(f"{file}::{name.replace('.', '::')}{bracket}{parameters}")
 
 

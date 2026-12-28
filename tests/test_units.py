@@ -308,6 +308,15 @@ def test_parse_log_prefers_the_traceback_to_a_summary_without_a_type():
         ("urllib.error.HTTPError: HTTP Error 503: busy", "HTTPError"), ("assert 1 == 2", "AssertionError")]
 
 
+def test_parse_log_names_the_test_file_when_one_error_led_to_another():
+    found = logs.parse_log(log_of(
+        "=== FAILURES ===", "____ test_a ____", "lib/shell.py:7: in send", "    write()", "E   BrokenPipeError: gone", "",
+        "The above exception was the direct cause of the following exception:", "",
+        ">   run()", "", "tests/test_shell.py:3:", "_ _ _ _ _", ">   raise RuntimeError('dead')", "E   RuntimeError: dead", "",
+        "lib/shell.py:9: RuntimeError", "1 failed in 1.0s"))
+    assert [(f["test"], f["message"]) for f in found] == [("tests/test_shell.py::test_a", "RuntimeError: dead")]
+
+
 def test_parse_log_names_crashes():
     found = logs.parse_log(log_of(
         "[gw0] [ 50%] PASSED tests\\t.py::a", "[gw0] [100%] FAILED tests\\t.py::b", "worker 'gw0' crashed while running 'tests\\\\t.py::b'",

@@ -116,6 +116,9 @@ ALSO ON MASTER: not yours
 | Project | Cause of the flaky test | Contribution | Status |
 |---|---|---|---|
 | **Hypothesis** | two random rules were not always active together | [Fix](https://github.com/HypothesisWorks/hypothesis/pull/5071) | **Merged** |
+| **debugpy** (Microsoft) | attaching again while the last session was closing never connected: a real bug | [Fix](https://github.com/microsoft/debugpy/pull/2157) | Open |
+| **PyRIT** (Microsoft) | Windows gave the number of a closed handle to another thread | [Fix](https://github.com/microsoft/PyRIT/pull/5719) | Open |
+| **browser-use** | the test expected a folder to be deleted before its process had ended | [Fix](https://github.com/browser-use/browser-use/pull/6846) | Open |
 | **Sphinx** | the test server had only 0.25 s to answer | [Fix](https://github.com/sphinx-doc/sphinx/pull/15032) | Open |
 | **python-telegram-bot** | two offline tests contacted Telegram | [Fix](https://github.com/python-telegram-bot/python-telegram-bot/pull/5481) | Open |
 | **Luigi** | two steps of a test happened at the same moment | [Fix](https://github.com/spotify/luigi/pull/3536) | Open |
@@ -125,13 +128,14 @@ ALSO ON MASTER: not yours
 | **dramatiq** | a notification was lost just before a thread started waiting | [Report](https://github.com/Bogdanp/dramatiq/issues/932) | Reported |
 
 `shakedown scan` found all of these tests, and `shakedown diagnose` found the cause in Hypothesis, Sphinx, Luigi, Prefect and
-Celery. The other three causes were found by reading the CI logs and the code.
+Celery. The other causes were found by reading the CI logs and the code.
 
 The [field study](field-study/README.md) has the details:
 
 - **First scan:** 171 well-known projects, with 242 flaky tests in 46 of them.
 - **Second scan:** version 0.3 also compares branches. On 42 large projects, such as pandas, scikit-learn and Sphinx, it
   found 153 flaky tests in 30.
+- **Third scan:** another 42 projects, with 250 flaky tests in 29 of them.
 - **Cross-check:** in five cases checked so far (scikit-learn, Streamlit, CrewAI, MLflow, Reflex), the project fixed the
   same test in the same weeks.
 
