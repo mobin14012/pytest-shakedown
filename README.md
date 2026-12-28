@@ -72,17 +72,44 @@ The demo takes about a minute and diagnoses a small flaky test that comes with S
 
 | Command | What it does |
 |---|---|
+| `shakedown check OWNER/REPO#123` | tells whether the failed tests of a pull request are its own fault |
 | `shakedown scan OWNER/REPO` | finds flaky tests in a repository's GitHub Actions history |
 | `shakedown diagnose --cases shakedown-cases.json` | replays the top failure that `scan` saved, and finds its cause |
 | `shakedown diagnose TEST` | finds out what makes one test fail |
 | `shakedown diagnose TEST --issue report.md` | also writes the text for a bug report |
 | `shakedown run TEST --rng-seed 102` | runs a test under exact conditions |
 
-`scan` also needs the [GitHub CLI](https://cli.github.com), signed in.
+`check` and `scan` also need the [GitHub CLI](https://cli.github.com), signed in.
 
 > [!WARNING]
 > **Your tests really run**, up to a few hundred times and sometimes several at once. Don't point Shakedown at tests that
 > touch production systems, and only diagnose projects whose code you trust.
+
+## Is my pull request to blame?
+
+`shakedown check` takes a pull request with failed tests, and looks for the same failures on the main branch and in other
+people's pull requests. This is a pull request to python-telegram-bot with three failed jobs:
+
+```console
+$ shakedown check python-telegram-bot/python-telegram-bot#5481
+
+ONLY IN THIS PULL REQUEST: look at these first
+  pytest (3.14, windows-latest)
+    tests/_files/test_sticker.py::TestStickerSetWithRequest::test_add_sticker_to_set
+      telegram.error.NetworkError: httpx.ConnectError:
+      a connection failed: if you did not touch that code, run it once more
+
+ALSO ON MASTER: not yours
+  pytest (3.15, ubuntu-latest)
+    tests/test_bot.py::TestBotWithRequest::test_send_close_date_default_tz[UTC]
+      AttributeError: 'NoneType' object has no attribute 'astimezone'
+      failed in 3 of 4 runs on master
+  check-conformity (3.11, ubuntu-latest)
+    tests/test_official/test_official.py::test_check_method[sendMessage]
+      failed in 4 of 4 runs on master
+```
+
+<sub>Shortened. A test only counts as the same failure if its error is the same too.</sub>
 
 ## Used on real projects
 
@@ -115,7 +142,8 @@ The [field study](field-study/README.md) has the details:
    are tried first.
 3. **Confirm.** Run the most suspicious setting and its opposite 10 more times each. A cause is reported only if the
    difference is statistically clear.
-4. **Compare.** Check the local error type against the one from CI, and report a mismatch.
+4. **Compare.** Check the local error against the one from CI, its type and its message. If they differ, keep looking, and
+   say so in the report.
 
 ### What it changes
 
@@ -141,7 +169,7 @@ Shakedown looks for three signs:
 
 - a job failed, and passed when it was re-run on the same commit (proof)
 - pytest itself ran the test again, and it passed (proof)
-- a test failed on unrelated branches, while the same job passed in between most failures (probably flaky)
+- a test failed with the same error on unrelated branches, while the same job passed in between most failures (probably flaky)
 
 It reads those logs for the failed test, its error, the time, the random seed and the tests that ran before it (on the same
 pytest-xdist worker, if there were several). Order needs a log made with `pytest -v`. It also says when the test's file or a
@@ -237,7 +265,9 @@ A second, smaller benchmark ([`benchmark/run.py`](benchmark/run.py)) has 22 made
 - Not controlled: the order in which asyncio runs its tasks, and differences in OS or dependency versions between CI and your
   machine. `pauses` finds races only between two calls to the project's own Python functions.
 - A pytest-randomly seed from CI is reused as a plain seed; its exact shuffle is not recreated.
-- The CI comparison looks at the error type only, so two different `AssertionError`s count as a match.
+- The CI comparison looks at the first line of the error, so two different problems with the same words count as a match.
+- `check` reads GitHub Actions only. For a job without pytest results, such as a linter, it can only say whether the same job
+  fails on the main branch too.
 - GitHub deletes logs after a while (90 days by default).
 
 ## Related tools

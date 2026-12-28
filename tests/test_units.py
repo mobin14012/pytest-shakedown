@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from shakedown import ci, cli, explain, logs, report
+from shakedown import check, ci, cli, explain, logs, report
 from shakedown.engine import Doctor, ddmin
 from shakedown.runner import Condition, Outcome, ShakedownError, NotReached
 from shakedown.stats import fisher_greater, wilson
@@ -119,6 +119,17 @@ def test_ci_time_is_tried_and_error_compared():
     assert (same.causes[0].axis, same.causes[0].matches_ci) == ("clock", True)
     other = diagnose(lambda c: c.clock == when, ci=case, error="KeyError")
     assert other.causes[0].matches_ci is False
+
+
+def test_search_goes_on_when_the_message_differs_from_ci():
+    class Two(FakeRunner):
+        def run(self, nodeid, cond):
+            message = "bad hash order" if cond.hash_seed == 1 else "seed gave no result" if cond.rng_seed == 2 else None
+            return Outcome(bool(message), "AssertionError" if message else None, message)
+
+    ci = {"error_type": "AssertionError", "message": "AssertionError: seed gave no result"}
+    causes = Doctor(Two(None), "t.py::victim", ci=ci, axes=["hash", "rng"]).diagnose().causes
+    assert [(c.axis, c.matches_ci, c.same_message) for c in causes] == [("rng", True, True), ("hash", True, False)]
 
 
 def test_ci_order_is_tried_first():
@@ -280,6 +291,50 @@ def test_parse_log_names_windows_files_like_others():
     assert [(f["test"], f["ran_before"]) for f in found] == [("../tests/t.py::b[c\\d]", ["../tests/t.py::a"])]
 
 
+def test_parse_log_with_short_tracebacks_and_a_bare_summary():
+    found = logs.parse_log(log_of(
+        "=== FAILURES ===", "____ test_a ____", "t.py:3: in test_a", "    go()", "E   KeyError: 'first'",
+        "During handling of the above exception, another exception occurred:",
+        "lib.py:9: in go", "E   pkg.Boom: no luck", "E", "E   more about it", "=== short test summary info ===", "FAILED t.py::test_a"))
+    assert [(f["message"], f["error_type"]) for f in found] == [("pkg.Boom: no luck", "Boom")]
+
+
+def test_parse_log_prefers_the_traceback_to_a_summary_without_a_type():
+    found = logs.parse_log(log_of(
+        "=== FAILURES ===", "____ test_a ____", ">   get()", "E   urllib.error.HTTPError: HTTP Error 503: busy", "", "u.py:6: HTTPError",
+        "____ test_b ____", ">   assert f() == 2", "E   assert 1 == 2", "", "t.py:9: AssertionError",
+        "=== short test summary info ===", "FAILED t.py::test_a - urllib.er...", "FAILED t.py::test_b - assert 1 == 2"))
+    assert [(f["message"], f["error_type"]) for f in found] == [
+        ("urllib.error.HTTPError: HTTP Error 503: busy", "HTTPError"), ("assert 1 == 2", "AssertionError")]
+
+
+def test_parse_log_names_crashes():
+    found = logs.parse_log(log_of(
+        "[gw0] [ 50%] PASSED tests\\t.py::a", "[gw0] [100%] FAILED tests\\t.py::b", "worker 'gw0' crashed while running 'tests\\\\t.py::b'",
+        "FAILED tests\\t.py::b - wo..."))
+    assert [(f["test"], f["error_type"], f["ran_before"]) for f in found] == [("tests/t.py::b", "Crash", ["tests/t.py::a"])]
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("HTTPError: HTTP Error 503: Backend.max_conn reached", True), ("HTTPError: 429 Client Error: Too Many Requests", True),
+    ("gaierror: [Errno 11001] getaddrinfo failed", True), ("HTTPClientError: HTTP 500: Internal Server Error", False),
+    ("HTTPError: 503 Server Error: Service Unavailable for url: http://127.0.0.1:80/", False),
+    ("AssertionError: assert 503 == 200", False), (None, False)])
+def test_outside(message, expected):
+    assert logs.outside(message) is expected
+
+
+@pytest.mark.parametrize("ci_error, here, expected", [
+    (("ValueError", "ValueError: took 1.25s at 0x7f12"), ("ValueError", "took 0.9s at 0xab"), "same"),
+    (("AssertionError", "assert 1 == 2"), ("AssertionError", "assert 'left.txt' in listing"), "type"),
+    (("AssertionError", "AssertionError: Mismatch in ro..."), ("AssertionError", "Mismatch in row 7"), "same"),
+    (("pkg", None), ("pkg", "x"), "same"), (("KeyError", "KeyError: 1"), ("ValueError", "1"), "different"),
+    (("AssertionError", "assert not {'C:/Users/a/b.txt'}"), ("AssertionError", "assert not {'C:\\\\Users\\\\x\\\\y.txt'}"), "same"),
+    (("Crash", "worker died"), ("Timeout", "no result after 120s"), "same"), ((None, None), ("ValueError", "x"), None)])
+def test_same_error(ci_error, here, expected):
+    assert logs.same_error(*ci_error, *here) == expected
+
+
 def test_parse_log_with_only_verbose_lines():
     found = logs.parse_log(log_of("[gw0] [ 25%] PASSED t.py::a", "[gw0] [ 50%] FAILED t.py::b",
                                   "=== FAILURES ===", "____ b ____", "E   ValueError: x", "t.py:3: ValueError"))
@@ -370,7 +425,9 @@ def test_scan_ranks_mass_failures_last():
 
 @pytest.mark.parametrize("message, expected", [
     ("SSLWantWriteError(3, 'x') [single exception in ExceptionGroup]", "SSLWantWriteError"),
-    ("pkg.Boom", "Boom"), ("AssertionErr...", None), ("no idea what", None), (None, None)])
+    ("pkg.Boom", "Boom"), ("AssertionErr...", None), ("no idea what", None), (None, None),
+    ("worker 'gw1' crashed while running 't.py::a'", "Crash"),
+    ("Failed: Timeout (>60.0s) from pytest-timeout.", "Timeout")])
 def test_error_type(message, expected):
     assert logs.error_type(message) == expected
 
@@ -417,6 +474,12 @@ def test_scan_compares_branches():
     assert [(t["test"], t["branches"], t["evidence"]) for t in tests] == [("t.py::x", 2, ci.BRANCHES)]
     # Nothing passed in between: the main branch may simply have been broken.
     github = FakeGitHub((1, "z", [ok]), (2, "a", [{"test": X}]), (3, "b", [{"test": X}]), (4, "c", [ok]))
+    assert ci.scan("o/r", fetch=github)["tests"] == []
+
+
+def test_scan_wants_the_same_error_on_the_other_branch():
+    style = [[{"test": [f"FAILED t.py::style - AssertionError: {why}"]}] for why in ("too long: a.py", "unused import os")]
+    github = FakeGitHub((1, "a", style[0]), (2, "b", [{"test": None}]), (3, "c", style[1]))
     assert ci.scan("o/r", fetch=github)["tests"] == []
 
 
@@ -513,6 +576,78 @@ def test_scan_spends_its_limit_on_test_logs():
     lint = [(i, f"b{i}", [{f"lint{'abcdef'[i]}": ["nothing"]}, {f"lint{'abcdef'[i]}": None}]) for i in range(1, 4)]
     github = FakeGitHub((0, "a", [{"test": X}, {"test": None}]), *lint)
     assert [t["test"] for t in ci.scan("o/r", max_jobs=2, fetch=github)["tests"]] == ["t.py::x"]
+
+
+def test_scan_ranks_outside_trouble_after_real_failures():
+    down = [f"FAILED t.py::web - HTTPError: HTTP Error 503: busy"]
+    github = FakeGitHub(*((i, "a", [{"test": down}, {"test": None}]) for i in (1, 2)), (3, "b", [{"test": X}, {"test": None}]))
+    assert [(t["test"], t["outside"]) for t in ci.scan("o/r", fetch=github)["tests"]] == [("t.py::x", False), ("t.py::web", True)]
+
+
+class FakePull(FakeGitHub):
+    """The newest run belongs to pull request 7. Runs of the branch 'main' are what it is compared with."""
+
+    def __call__(self, path):
+        me = list(self.runs)[-1]
+        if path.endswith("/pulls/7"):
+            return json.dumps({"head": {"sha": f"c{me}"}, "base": {"ref": "main"}})
+        if "/pulls/7/files" in path:
+            return json.dumps([{"filename": "lib/t.py"}])
+        if "/actions/runs?head_sha=" in path:
+            return json.dumps({"workflow_runs": [{**self.run(*self.runs[me]), "status": "completed"}]})
+        if "/workflows/5/runs?created=" in path:
+            self.calls.append(path)
+            runs = [self.run(*r) for r in reversed(self.runs.values())]
+            if "&branch=main&" in path:
+                return json.dumps({"workflow_runs": [r for r in runs if r["head_branch"] == "main"]})
+            return json.dumps({"workflow_runs": [r for r in runs if r["conclusion"] == "failure"]})
+        return super().__call__(path)
+
+
+def verdicts(*runs):
+    github = FakePull(*runs)
+    result = check.check("o/r#7", fetch=github)
+    text = report.pull_request(result)
+    return {t["test"]: t["verdict"] for j in result["jobs"] for t in j["tests"]}, text, github
+
+
+def test_check_sorts_failures_by_where_else_they_happen():
+    down = ["FAILED u.py::web - HTTPError: HTTP Error 503: busy"]
+    mine = ["FAILED t.py::new - KeyError: 1"]
+    found, text, _ = verdicts((1, "main", [{"test": X}]), (2, "other", [{"test": Y}]), (3, "main", [{"test": None}]),
+                              (4, "me", [{"test": X + Y + down + mine}]))
+    assert found == {"t.py::x": check.BASE, "t.py::y": check.OTHERS, "u.py::web": check.OUTSIDE, "t.py::new": check.ONLY_HERE}
+    assert text.index("t.py::new") < text.index("u.py::web") < text.index("t.py::y") < text.index("t.py::x")
+    assert "failed in 1 of 2 runs on main" in text and "changes that test file" in text
+
+
+def test_check_wants_the_same_error():
+    found, _, _ = verdicts((1, "main", [{"test": ["FAILED t.py::x - KeyError: 1"]}]),
+                           (2, "other", [{"test": ["FAILED t.py::x - ValueError: something else entirely"]}]), (3, "me", [{"test": X}]))
+    assert found == {"t.py::x": check.ONLY_HERE}
+
+
+def test_check_does_not_read_other_branches_without_need():
+    _, _, github = verdicts((1, "main", [{"test": X}]), (2, "other", [{"test": Y}]), (3, "me", [{"test": X}]))
+    assert not any("/jobs/2-" in c for c in github.calls)
+
+
+def test_check_compares_whole_jobs_without_test_results():
+    broken = ["make: *** Error 1"]
+    result = check.check("https://github.com/o/r/pull/7/files", fetch=FakePull(
+        (1, "main", [{"docs": broken, "lint": None}]), (2, "other", [{"lint": broken}]),
+        (3, "me", [{"docs": broken, "lint": broken}])))
+    # Other people's lint failures say nothing about this one.
+    assert {j["job"]: j["verdict"] for j in result["jobs"]} == {"docs": check.BASE, "lint": check.UNKNOWN}
+    assert "JOBS WITHOUT TEST RESULTS" in report.pull_request(result)
+
+
+def test_check_of_a_green_pull_request(monkeypatch, capsys):
+    github = FakePull((1, "main", [{"test": None}]), (2, "me", [{"test": None}]))
+    monkeypatch.setattr(check, "check", lambda pull, log, real=check.check: real(pull, fetch=github, log=log))
+    assert cli.main(["check", "o/r#7"]) == 0
+    assert "No failed GitHub Actions jobs" in capsys.readouterr().out
+    assert cli.main(["check", "o/r"]) == 2
 
 
 def test_stuck_request_is_tried_again(monkeypatch):
